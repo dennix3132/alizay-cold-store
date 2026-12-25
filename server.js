@@ -1,0 +1,816 @@
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { Pool } = require('pg');
+const express = require('express');
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+const DATABASE_PATH = process.env.DATABASE_PATH || path.join(DATA_DIR, 'alizay.sqlite');
+const DATABASE_URL = process.env.DATABASE_URL;
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const blank = () => ({
+  users: [],
+  products: [],
+  batches: [],
+  sales: [],
+  log: [],
+  suppliers: ['Warehouse'],
+  nextReceipt: 1,
+  shop: {
+    name: 'ALIZAY COLD STORE',
+    address: '',
+    phone: '',
+    footer: 'Thank you for your business!'
+  }
+});
+const pool = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null;
+let stateCache = blank();
+let stateWriteQueue = Promise.resolve();
+const sessionCache = new Map();
+const loginAttempts = new Map();
+const loginAttemptCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [key, attempt] of loginAttempts) {
+    if (attempt.blockedUntil > 0 && attempt.blockedUntil <= now) loginAttempts.delete(key);
+    else if (attempt.blockedUntil === 0 && attempt.lastAt && now - attempt.lastAt >= 15 * 60 * 1000) loginAttempts.delete(key);
+  }
+}, 60 * 1000);
+loginAttemptCleanup.unref();
+
+function readState() {
+  return stateCache;
+}
+
+function publicState() {
+  const state = readState();
+  return {
+    ...state,
+    users: state.users.map(({ salt, hash, ...user }) => user)
+  };
+}
+
+async function writeState(state) {
+  stateWriteQueue = stateWriteQueue
+    .then(() => pool.query(`
+      INSERT INTO app_state (id, value, updated_at)
+      VALUES (1, $1::jsonb, $2)
+      ON CONFLICT (id) DO UPDATE
+      SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+    `, [JSON.stringify(state), Date.now()]))
+    .catch(err => {
+      console.error('PostgreSQL state write failed:', err);
+      throw err;
+    });
+  await stateWriteQueue;
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
+
+function uid() {
+  return `${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function day(date = new Date()) {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function money(value) {
+  return `GH₵${(value / 100).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function kg(value) {
+  return `${+(value / 1000).toFixed(3)} kg`;
+}
+
+function roundedPurchaseCents(value) {
+  return Math.ceil(value / 100) * 100;
+}
+
+function nextNo(values) {
+  return Math.max(0, ...values.map(value => Number(String(value).replace(/\D/g, '')))) + 1;
+}
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function safeEqual(left, right) {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function signSession(userId) {
+  const payload = `${userId}.${Date.now() + SESSION_TTL_MS}`;
+  const signature = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return `${payload}.${signature}`;
+}
+
+function verifySession(token) {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [userId, expires, signature] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`${userId}.${expires}`).digest('hex');
+  if (!safeEqual(signature, expected) || Number(expires) <= Date.now()) return null;
+  const cached = sessionCache.get(token);
+  return cached && cached.expiresAt > Date.now() ? cached.userId : null;
+}
+
+function parseCookies(header = '') {
+  return Object.fromEntries(header.split(';').filter(Boolean).map(part => {
+    const separator = part.indexOf('=');
+    return [part.slice(0, separator).trim(), decodeURIComponent(part.slice(separator + 1))];
+  }));
+}
+
+function setSession(res, userId) {
+  const token = signSession(userId);
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  sessionCache.set(token, { userId, expiresAt });
+  pool.query(
+    'INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)',
+    [token, userId, expiresAt]
+  ).catch(err => console.error('PostgreSQL session write failed:', err));
+  res.setHeader('Set-Cookie', `alizay_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
+}
+
+function clearSession(req, res) {
+  const token = parseCookies(req.headers.cookie).alizay_session;
+  if (token) {
+    sessionCache.delete(token);
+    pool.query('DELETE FROM sessions WHERE token = $1', [token])
+      .catch(err => console.error('PostgreSQL session delete failed:', err));
+  }
+  res.setHeader('Set-Cookie', 'alizay_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+}
+
+async function revokeSessions(userId) {
+  for (const [token, session] of sessionCache) {
+    if (session.userId === userId) sessionCache.delete(token);
+  }
+  await pool.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+}
+
+function requestUser(req) {
+  const userId = verifySession(parseCookies(req.headers.cookie).alizay_session);
+  if (!userId) return null;
+  const user = readState().users.find(candidate => candidate.id === userId && candidate.active);
+  return user || null;
+}
+
+function requireUser(req, res) {
+  const user = requestUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Please log in again.' });
+    return null;
+  }
+  return user;
+}
+
+function requireAdmin(req, res) {
+  const user = requireUser(req, res);
+  if (!user) return null;
+  if (user.role !== 'ADMIN') {
+    res.status(403).json({ error: 'Admin access is required.' });
+    return null;
+  }
+  return user;
+}
+
+function error(res, status, message) {
+  res.status(status).json({ error: message });
+}
+
+function validateText(value, label, max = 100) {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} is required.`);
+  if (value.trim().length > max) throw new Error(`${label} is too long.`);
+  return value.trim();
+}
+
+function positiveNumber(value, label) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) throw new Error(`Enter a valid ${label}.`);
+  return number;
+}
+
+function addLog(state, user, type, details) {
+  state.log.unshift({ at: Date.now(), staff: user?.name || 'System', type, details });
+  state.log = state.log.slice(0, 500);
+}
+
+function productById(state, id) {
+  const product = state.products.find(candidate => candidate.id === id);
+  if (!product) throw new Error('Product not found.');
+  return product;
+}
+
+function daysLeft(expiry) {
+  return Math.round((Date.parse(expiry) - Date.parse(day())) / 86400000);
+}
+
+function liveBatches(state, productId, box = 0) {
+  const product = state.products.find(candidate => candidate.id === productId);
+  return state.batches
+    .filter(batch => batch.product === productId
+      && batch.left > 0
+      && daysLeft(batch.expiry) >= 0
+      && (!box || (batch.box || product?.box || 0) === box))
+    .sort((a, b) => a.expiry.localeCompare(b.expiry) || a.received.localeCompare(b.received));
+}
+
+function available(state, productId, box = 0) {
+  return liveBatches(state, productId, box).reduce((total, batch) => total + batch.left, 0);
+}
+
+function availableUnits(state, productId) {
+  return state.batches
+    .filter(batch => batch.product === productId && batch.unitLeft > 0 && daysLeft(batch.expiry) >= 0)
+    .reduce((total, batch) => total + batch.unitLeft, 0);
+}
+
+let mutationQueue = Promise.resolve();
+
+function transaction(req, res, mutation) {
+  mutationQueue = mutationQueue.then(async () => {
+    try {
+      const state = readState();
+      const snapshot = JSON.parse(JSON.stringify(state));
+      const result = mutation(snapshot);
+      stateCache = snapshot;
+      await writeState(snapshot);
+      res.json(result);
+    } catch (err) {
+      error(res, 400, err.message || 'The request could not be completed.');
+    }
+  }).catch(() => {});
+}
+
+app.get('/api/state', (req, res) => {
+  const user = requireUser(req, res);
+  if (!user) return;
+  res.json(publicState());
+});
+
+app.get('/api/session', (req, res) => {
+  const user = requestUser(req);
+  const state = readState();
+  res.json({
+    user: user ? { id: user.id, name: user.name, username: user.username, role: user.role } : null,
+    needsSetup: state.users.length === 0
+  });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  try {
+    const state = readState();
+    if (state.users.length) return error(res, 409, 'An admin account already exists.');
+    const name = validateText(req.body.name, 'Name');
+    const username = validateText(req.body.username, 'Username', 50).toLowerCase();
+    const password = String(req.body.password || '');
+    if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
+    if (state.users.some(user => user.username.toLowerCase() === username)) return error(res, 409, 'That username is taken.');
+    const user = { id: uid(), name, username, role: 'ADMIN', phone: '', salt: crypto.randomBytes(16).toString('hex'), hash: '', active: true };
+    user.hash = hashPassword(password, user.salt);
+    transaction(req, res, state => {
+      state.users.push(user);
+      addLog(state, user, 'INITIAL_ADMIN_CREATED', `${name} created as the first admin`);
+      return { user: { id: user.id, name, username, role: user.role } };
+    });
+  } catch (err) {
+    error(res, 400, err.message);
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const username = validateText(req.body.username, 'Username', 50).toLowerCase();
+    const password = String(req.body.password || '');
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const attemptKey = `${ip}:${username}`;
+    const now = Date.now();
+    const attempts = loginAttempts.get(attemptKey);
+    if (attempts?.blockedUntil > now) {
+      const retryAfterSeconds = Math.ceil((attempts.blockedUntil - now) / 1000);
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      return error(res, 429, 'Too many login attempts. Try again later.');
+    }
+    if (attempts?.blockedUntil && attempts.blockedUntil <= now) loginAttempts.delete(attemptKey);
+    const state = readState();
+    const user = state.users.find(candidate => candidate.username.toLowerCase() === username);
+    if (!user || !user.active || !safeEqual(user.hash, hashPassword(password, user.salt))) {
+      const current = loginAttempts.get(attemptKey) || { count: 0, blockedUntil: 0, lastAt: now };
+      current.count += 1;
+      current.lastAt = now;
+      if (current.count >= 5) {
+        current.blockedUntil = now + 15 * 60 * 1000;
+      }
+      loginAttempts.set(attemptKey, current);
+      if (current.blockedUntil > now) res.setHeader('Retry-After', '900');
+      return error(res, 401, 'Wrong username or password.');
+    }
+    loginAttempts.delete(attemptKey);
+    setSession(res, user.id);
+    res.json({ user: { id: user.id, name: user.name, username: user.username, role: user.role } });
+  } catch (err) {
+    error(res, 400, err.message);
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSession(req, res);
+  res.status(204).end();
+});
+
+app.post('/api/users', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  const name = validateText(req.body.name, 'Name');
+  const username = validateText(req.body.username, 'Username', 50).toLowerCase();
+  const password = String(req.body.password || '');
+  const role = req.body.role === 'ADMIN' ? 'ADMIN' : 'STAFF';
+  if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
+  transaction(req, res, state => {
+    if (state.users.some(user => user.username.toLowerCase() === username)) throw new Error('That username is taken.');
+    const user = { id: uid(), name, username, role, phone: String(req.body.phone || '').trim(), salt: crypto.randomBytes(16).toString('hex'), hash: '', active: true };
+    user.hash = hashPassword(password, user.salt);
+    state.users.push(user);
+    addLog(state, actor, 'ACCOUNT_CREATED', `${name} (${role})`);
+    return { user: { id: user.id, name, username, role } };
+  });
+});
+
+app.patch('/api/users/:id/password', async (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  const password = String(req.body.password || '');
+  if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
+  try {
+    await revokeSessions(req.params.id);
+  } catch (err) {
+    return error(res, 500, 'Could not revoke existing sessions.');
+  }
+  transaction(req, res, state => {
+    const user = state.users.find(candidate => candidate.id === req.params.id);
+    if (!user) throw new Error('Account not found.');
+    user.salt = crypto.randomBytes(16).toString('hex');
+    user.hash = hashPassword(password, user.salt);
+    addLog(state, actor, 'PASSWORD_CHANGED', user.name);
+    return { ok: true };
+  });
+});
+
+app.patch('/api/users/:id/toggle', async (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  if (actor.id === req.params.id) return error(res, 400, 'You cannot disable your own account.');
+  let disabling = false;
+  const target = readState().users.find(candidate => candidate.id === req.params.id);
+  if (target?.active) disabling = true;
+  transaction(req, res, state => {
+    const user = state.users.find(candidate => candidate.id === req.params.id);
+    if (!user) throw new Error('Account not found.');
+    user.active = !user.active;
+    addLog(state, actor, user.active ? 'ACCOUNT_ENABLED' : 'ACCOUNT_DISABLED', user.name);
+    return { ok: true };
+  });
+  if (disabling) {
+    try {
+      await revokeSessions(req.params.id);
+    } catch (err) {
+      console.error('Could not revoke disabled account sessions:', err);
+    }
+  }
+});
+
+app.put('/api/products/:id', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  const category = validateText(req.body.category, 'Category', 50);
+  const price = req.body.price ? Math.round(positiveNumber(req.body.price, 'price') * 100) : 0;
+  const unitPrice = req.body.unitPrice ? Math.round(positiveNumber(req.body.unitPrice, 'unit price') * 100) : 0;
+  const boxPrice = req.body.boxPrice ? Math.round(positiveNumber(req.body.boxPrice, 'box price') * 100) : 0;
+  const box = req.body.box ? Math.round(positiveNumber(req.body.box, 'box weight') * 1000) : 0;
+  transaction(req, res, state => {
+    const product = productById(state, req.params.id);
+    product.category = category;
+    const unitAllowed=category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
+    if(unitAllowed) product.price = null;
+    else product.price = price;
+    product.unitPrice = unitAllowed ? unitPrice : 0;
+    product.boxPrice = unitAllowed ? 0 : boxPrice;
+    product.box = box;
+    addLog(state, actor, 'PRICE_UPDATED', `${product.name}: ${money(product.price)}/kg`);
+    return { ok: true };
+  });
+});
+
+app.post('/api/batches', (req, res) => {
+  const actor = requireUser(req, res);
+  if (!actor) return;
+  const name = validateText(req.body.product, 'Product');
+  const invoice = validateText(req.body.invoice, 'Invoice number', 100);
+  const brand = String(req.body.brand || '').trim().slice(0, 100);
+  const unitPrice = req.body.unitPrice ? Math.round(positiveNumber(req.body.unitPrice, 'unit price') * 100) : 0;
+  const boxPrice = req.body.boxPrice ? Math.round(positiveNumber(req.body.boxPrice, 'box price') * 100) : 0;
+  const received = String(req.body.received || '');
+  const expiry = String(req.body.expiry || '');
+  if (!received || !expiry || expiry < day() || expiry < received) return error(res, 400, 'The expiry date has already passed or is before the received date.');
+  const unit = ['box','unit'].includes(req.body.unit) ? req.body.unit : 'kg';
+  if(unit === 'unit'){
+    const existingProduct=readState().products.find(candidate=>candidate.name.toLowerCase()===name.toLowerCase());
+    const category=existingProduct?.category||req.body.category||'';
+    const unitProduct=String(category).toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard');
+    if(!unitProduct){
+      throw new Error('Units are only available for sausages and gizzard.');
+    }
+  }
+  const quantity = positiveNumber(req.body.quantity, 'quantity');
+  const costInput = positiveNumber(req.body.cost, unit === 'box' ? 'cost per box' : 'total cost');
+  const cost = unit === 'box' ? Math.round(costInput * quantity * 100) : Math.round(costInput * 100);
+  const box = unit === 'box' ? Math.round(positiveNumber(req.body.boxKg, 'box weight') * 1000) : 0;
+  const unitCount = unit === 'unit' ? Math.round(quantity) : 0;
+  if (unit === 'unit' && unitCount !== quantity) return error(res, 400, 'Enter a whole number of units.');
+  const grams = unit === 'unit' ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
+  if (unit !== 'unit' && !grams) return error(res, 400, 'Quantity is too small.');
+  transaction(req, res, state => {
+    if (state.batches.some(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase())) {
+      throw new Error('That invoice number has already been used.');
+    }
+    let product = state.products.find(candidate => candidate.name.toLowerCase() === name.toLowerCase());
+    if (!product) {
+      if (actor.role !== 'ADMIN') throw new Error('Only an admin can create a new product.');
+      const unitAllowedCategory=validateText(req.body.category || 'General', 'Category', 50);
+      product = {
+        id: uid(),
+        sku: `ALZ-${String(nextNo(state.products.map(candidate => candidate.sku))).padStart(3, '0')}`,
+        name,
+        category: unitAllowedCategory,
+        brand,
+        price: (unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? null : (req.body.price ? Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100) : 0),
+        unitPrice: ((unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? unitPrice : 0),
+        boxPrice: ((unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? 0 : boxPrice),
+        box: 0
+      };
+      state.products.push(product);
+    } else {
+      if (brand) product.brand = brand;
+      const unitAllowed=product.category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
+      if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
+      if(!unitAllowed) product.unitPrice = 0;
+      if(!unitAllowed&&boxPrice) product.boxPrice = boxPrice;
+      if(unitAllowed) product.boxPrice = 0;
+      if (actor.role === 'ADMIN') {
+        if(!unitAllowed && req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
+      }
+    }
+    if (box) {
+      state.batches.forEach(batch => {
+        if (batch.product === product.id && !batch.box && product.box) batch.box = product.box;
+      });
+      product.box = box;
+    }
+    const supplier = 'Warehouse';
+    if (supplier && !state.suppliers.includes(supplier)) state.suppliers.push(supplier);
+    const batch = {
+      id: uid(),
+      code: `B${String(nextNo(state.batches.map(candidate => candidate.code))).padStart(4, '0')}`,
+      product: product.id,
+      supplier,
+      invoice,
+      received,
+      expiry,
+      qty: grams,
+      left: grams,
+      cost: grams ? cost * 1000 / grams : cost / unitCount,
+      total: cost,
+      ...(unit === 'unit' ? { unitCount, unitLeft: unitCount } : {}),
+      ...(box ? { box } : {})
+    };
+    state.batches.push(batch);
+    addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${kg(grams)} of ${product.name}`);
+    return { ok: true };
+  });
+});
+
+app.post('/api/sales', (req, res) => {
+  const actor = requireUser(req, res);
+  if (!actor) return;
+  const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+  if (!lines.length) return error(res, 400, 'Add at least one product.');
+  transaction(req, res, state => {
+    let cost = 0;
+    let total = 0;
+    for (const line of [...lines].sort((a, b) => Number(!!b.box) - Number(!!a.box))) {
+      const product = productById(state, line.product);
+      if (line.units) {
+        const unitProduct=(product.category||'').toLowerCase()==='sausages'||(product.name||'').toLowerCase().includes('gizzard');
+        if(!unitProduct) throw new Error(`Units are only available for sausages and gizzard.`);
+        const units = Math.floor(positiveNumber(line.units, 'unit quantity'));
+        if (units !== Number(line.units)) throw new Error('Use a whole number of units.');
+        const unitPrice = Math.round(positiveNumber(line.unitPrice || product.unitPrice, 'unit price'));
+        if (!product.unitPrice || product.unitPrice !== unitPrice) throw new Error(`The unit price of ${product.name} has changed. Remove it and add it again.`);
+        if (units > availableUnits(state, product.id)) throw new Error(`Only ${availableUnits(state, product.id)} units of ${product.name} available.`);
+        const lineAmount = roundedPurchaseCents(units * product.unitPrice);
+        line.amount = lineAmount;
+        line.name = product.name;
+        line.price = product.unitPrice;
+        line.qtyText = `${units} ${units === 1 ? 'unit' : 'units'}`;
+        total += lineAmount;
+        let remaining = units;
+        line.from = [];
+        for (const batch of state.batches.filter(batch => batch.product === product.id && batch.unitLeft > 0 && daysLeft(batch.expiry) >= 0).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.received.localeCompare(b.received))) {
+          if (!remaining) break;
+          const take = Math.min(remaining, batch.unitLeft);
+          batch.unitLeft -= take;
+          remaining -= take;
+          cost += take * (batch.cost || 0);
+          line.from.push({ batch: batch.id, units: take });
+        }
+        continue;
+      }
+      const box = line.box ? Math.round(positiveNumber(line.box, 'box weight')) : 0;
+      const price = Math.round(positiveNumber(line.price, 'price'));
+      if (box && line.boxPrice) {
+        const boxPrice = Math.round(positiveNumber(line.boxPrice, 'box price'));
+        const currentBoxPrice = product.boxPrice || Math.round(box * product.price / 1000);
+        if (currentBoxPrice !== boxPrice) throw new Error(`The box price of ${product.name} has changed. Remove it and add it again.`);
+      } else if (product.price !== price) {
+        throw new Error(`The price of ${product.name} has changed. Remove it and add it again.`);
+      }
+      const grams = Math.round(positiveNumber(line.grams, 'quantity'));
+      if (grams > available(state, product.id, box)) throw new Error(`Only ${kg(available(state, product.id, box))} of ${product.name} available${box ? ` in ${kg(box)} boxes` : ''}.`);
+      const boxCount=box?grams/box:0;
+      const boxAmount=product.boxPrice || Math.round(box*product.price/1000);
+      const lineAmount = box
+        ? roundedPurchaseCents(boxCount*boxAmount)
+        : roundedPurchaseCents(grams*product.price/1000);
+      line.amount = lineAmount;
+      line.name = product.name;
+      line.price = product.price;
+      line.qtyText = box
+        ? `${+(grams / box).toFixed(2)} × ${kg(box)} ${grams / box === 1 ? 'box' : 'boxes'}`
+        : (typeof line.qtyText === 'string' && line.qtyText.length <= 100
+          ? line.qtyText
+          : `${+(grams / 1000).toFixed(3)} kg`);
+      total += lineAmount;
+      let remaining = grams;
+      line.from = [];
+      for (const batch of liveBatches(state, product.id, box)) {
+        if (!remaining) break;
+        const take = Math.min(remaining, batch.left);
+        batch.left -= take;
+        remaining -= take;
+        cost += take * batch.cost / 1000;
+        line.from.push({ batch: batch.id, grams: take });
+      }
+    }
+    const payment = ['Cash', 'Mobile Money'].includes(req.body.payment) ? req.body.payment : 'Cash';
+    const paidInput = req.body.paid === '' || req.body.paid == null ? NaN : Number(req.body.paid);
+    const paid = !Number.isFinite(paidInput) ? total : Math.round(paidInput * 100);
+    if (paid < total) throw new Error(`Amount given is less than the total of ${money(total)}.`);
+    const sale = {
+      id: uid(),
+      no: `R${String(state.nextReceipt++).padStart(6, '0')}`,
+      at: Date.now(),
+      cashier: actor.name,
+      customer: String(req.body.customer || '').trim() || 'Walk-in customer',
+      payment,
+      items: lines,
+      total,
+      paid,
+      cost: Math.round(cost)
+    };
+    state.sales.unshift(sale);
+    addLog(state, actor, 'SALE', `${sale.no}: ${money(total)} to ${sale.customer}`);
+    return { sale };
+  });
+});
+
+app.post('/api/sales/:id/void', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  transaction(req, res, state => {
+    const sale = state.sales.find(candidate => candidate.id === req.params.id);
+    if (!sale || sale.voided) throw new Error('Already cancelled.');
+    sale.voided = true;
+    sale.items.forEach(item => item.from.forEach(allocation => {
+      const batch = state.batches.find(candidate => candidate.id === allocation.batch);
+      if (!batch) return;
+      if (allocation.units) batch.unitLeft = (batch.unitLeft || 0) + allocation.units;
+      if (allocation.grams) batch.left += allocation.grams;
+    }));
+    addLog(state, actor, 'SALE_CANCELLED', `${sale.no}: ${money(sale.total)}`);
+    return { ok: true };
+  });
+});
+
+app.post('/api/batches/:id/write-off', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  transaction(req, res, state => {
+    const batch = state.batches.find(candidate => candidate.id === req.params.id);
+    if (!batch) throw new Error('Batch not found.');
+    const product = productById(state, batch.product);
+    addLog(state, actor, 'STOCK_REMOVED', `${batch.code}: ${kg(batch.left)} of ${product.name} expired`);
+    batch.left = 0;
+    batch.unitLeft = 0;
+    return { ok: true };
+  });
+});
+
+app.put('/api/shop', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  transaction(req, res, state => {
+    state.shop = {
+      name: validateText(req.body.name, 'Shop name', 100),
+      address: String(req.body.address || '').trim().slice(0, 200),
+      phone: String(req.body.phone || '').trim().slice(0, 50),
+      footer: String(req.body.footer || '').trim().slice(0, 200)
+    };
+    addLog(state, actor, 'SETTINGS_UPDATED', 'Receipt details updated');
+    return { ok: true };
+  });
+});
+
+const SAMPLES = [
+  ['Mackerel (Salmon)', 'Fish', 28, 35, 20, 10, 180], ['Herrings', 'Fish', 22, 28, 20, 8, 150],
+  ['Red fish', 'Fish', 35, 44, 20, 5, 160], ['Tilapia', 'Fish', 38, 48, 10, 6, 14],
+  ['Chicken thighs', 'Chicken', 32, 40, 10, 12, 200], ['Chicken wings', 'Chicken', 36, 45, 10, 8, 200],
+  ['Chicken back', 'Chicken', 18, 24, 10, 10, 120], ['Whole chicken', 'Chicken', 40, 50, 12, 5, 120],
+  ['Gizzard', 'Chicken', 34, 43, 10, 4, 90], ['Turkey tails', 'Turkey', 38, 47, 10, 6, 150],
+  ['Turkey wings', 'Turkey', 45, 56, 10, 4, 150], ['Beef', 'Meat', 70, 85, 20, 3, 60],
+  ['Goat meat', 'Meat', 75, 92, 15, 2, 60], ['Pig feet', 'Meat', 24, 31, 10, 5, 90],
+  ['Sausages', 'Sausages', 30, 39, 5, 10, 100]
+];
+
+app.post('/api/test-data', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  transaction(req, res, state => {
+    if (state.products.some(product => product.sample)) throw new Error('Test products are already loaded.');
+    let count = 0;
+    for (const [name, category, cost, price, boxKg, boxes, life] of SAMPLES) {
+      if (state.products.some(product => product.name.toLowerCase() === name.toLowerCase())) continue;
+      const unitAllowed=category === 'Sausages' || name.toLowerCase().includes('gizzard');
+      const product = { id: uid(), sku: `ALZ-${String(nextNo(state.products.map(candidate => candidate.sku))).padStart(3, '0')}`, name, category, price: unitAllowed ? null : price * 100, box: boxKg * 1000, sample: true };
+      if (unitAllowed) product.unitPrice = 500;
+      const expiry = new Date();
+      expiry.setDate(expiry.getDate() + life);
+      const grams = boxes * boxKg * 1000;
+      const code = `B${String(nextNo(state.batches.map(candidate => candidate.code))).padStart(4, '0')}`;
+      state.products.push(product);
+      state.batches.push({
+        id: uid(),
+        code,
+        product: product.id,
+        supplier: 'Warehouse',
+        invoice: `TEST-${code}`,
+        received: day(),
+        expiry: day(expiry),
+        qty: grams,
+        left: grams,
+        cost: cost * 100,
+        box: boxKg * 1000,
+        ...(category === 'Sausages' || name.toLowerCase().includes('gizzard') ? { unitCount: boxes * 10, unitLeft: boxes * 10 } : {})
+      });
+      count++;
+    }
+    if (!state.suppliers.includes('Warehouse')) state.suppliers.push('Warehouse');
+    addLog(state, actor, 'TEST_DATA_LOADED', `${count} test products added`);
+    return { ok: true };
+  });
+});
+
+app.delete('/api/test-data', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  transaction(req, res, state => {
+    const testIds = new Set(state.products.filter(product => product.sample).map(product => product.id));
+    const removedSales = state.sales.filter(sale => sale.items.some(item => testIds.has(item.product)));
+    for (const sale of removedSales) {
+      if (sale.voided) continue;
+      for (const item of sale.items) {
+        if (testIds.has(item.product)) continue;
+        for (const allocation of item.from) {
+          const batch = state.batches.find(candidate => candidate.id === allocation.batch);
+          if (batch) batch.left += allocation.grams;
+        }
+      }
+    }
+    state.sales = state.sales.filter(sale => !removedSales.includes(sale));
+    state.batches = state.batches.filter(batch => !testIds.has(batch.product));
+    state.products = state.products.filter(product => !testIds.has(product.id));
+    if (!state.suppliers.includes('Warehouse')) state.suppliers.unshift('Warehouse');
+    if (!state.sales.length) state.nextReceipt = 1;
+    addLog(state, actor, 'TEST_DATA_REMOVED', `${testIds.size} test products and ${removedSales.length} sales removed`);
+    return { ok: true };
+  });
+});
+
+app.post('/api/restore', (req, res) => {
+  const actor = requireAdmin(req, res);
+  if (!actor) return;
+  const backup = req.body;
+  const arrays = ['users', 'products', 'batches', 'sales', 'log', 'suppliers'];
+  if (!arrays.every(key => Array.isArray(backup[key])) || !backup.shop || !backup.users.some(user => user.role === 'ADMIN' && user.active)) {
+    return error(res, 400, 'This is not an Alizay backup file.');
+  }
+  transaction(req, res, state => {
+    Object.assign(state, backup);
+    addLog(state, actor, 'BACKUP_RESTORED', 'A backup replaced the current records');
+    return { ok: true };
+  });
+});
+
+app.get('/api/backup', (req, res) => {
+  const user = requireAdmin(req, res);
+  if (!user) return;
+  res.json(readState());
+});
+
+app.get('/', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+app.use((req, res) => {
+  res.status(404).json({ error: 'Not found.' });
+});
+
+app.use((err, req, res, next) => {
+  if (err instanceof SyntaxError) return error(res, 400, 'Invalid JSON.');
+  console.error(err);
+  error(res, 500, 'Unexpected server error.');
+});
+
+async function initializeDatabase() {
+  if (!DATABASE_URL) throw new Error('DATABASE_URL is required. Set it to your PostgreSQL connection URL.');
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_state (
+      id SMALLINT PRIMARY KEY CHECK (id = 1),
+      value JSONB NOT NULL,
+      updated_at BIGINT NOT NULL
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      expires_at BIGINT NOT NULL
+    )
+  `);
+
+  const stateRow = await pool.query('SELECT value FROM app_state WHERE id = 1');
+  if (stateRow.rowCount) {
+    stateCache = stateRow.rows[0].value;
+  } else {
+    let migrated = blank();
+    if (fs.existsSync(DATABASE_PATH)) {
+      try {
+        const sqlite = new DatabaseSync(DATABASE_PATH);
+        const row = sqlite.prepare('SELECT value FROM app_state WHERE id = 1').get();
+        if (row) migrated = JSON.parse(row.value);
+        sqlite.close();
+      } catch (err) {
+        console.error('Could not read the SQLite database for migration:', err);
+      }
+    }
+    stateCache = migrated;
+    await writeState(stateCache);
+  }
+
+  await pool.query('DELETE FROM sessions WHERE expires_at <= $1', [Date.now()]);
+  const sessionRows = await pool.query('SELECT token, user_id, expires_at FROM sessions');
+  for (const session of sessionRows.rows) {
+    sessionCache.set(session.token, { userId: session.user_id, expiresAt: Number(session.expires_at) });
+  }
+}
+
+async function shutdown() {
+  await pool?.end();
+  process.exit(0);
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+initializeDatabase()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Alizay Cold Store is running at http://localhost:${PORT}`);
+      console.log('Database: PostgreSQL');
+    });
+  })
+  .catch(err => {
+    console.error('Database initialization failed:', err.message);
+    process.exit(1);
+  });

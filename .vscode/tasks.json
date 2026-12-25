@@ -1,0 +1,27 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "start-alizay",
+            "type": "shell",
+            "command": "npm.cmd",
+            "args": ["start"],
+            "isBackground": true,
+            "problemMatcher": {
+                "owner": "alizay",
+                "pattern": {
+                    "regexp": "^(.*)$",
+                    "message": 1
+                },
+                "background": {
+                    "activeOnStart": true,
+                    "beginsPattern": ".*",
+                    "endsPattern": "Alizay Cold Store is running"
+                }
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            }
+        }
+    ]
+}
