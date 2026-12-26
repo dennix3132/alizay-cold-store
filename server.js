@@ -80,6 +80,10 @@ function kg(value) {
   return `${+(value / 1000).toFixed(3)} kg`;
 }
 
+function units(value) {
+  return `${value} ${value === 1 ? 'unit' : 'units'}`;
+}
+
 function roundedPurchaseCents(value) {
   return Math.ceil(value / 100) * 100;
 }
@@ -398,7 +402,7 @@ app.put('/api/products/:id', async (req, res) => {
     product.unitPrice = unitAllowed ? unitPrice : 0;
     product.boxPrice = unitAllowed ? 0 : boxPrice;
     product.box = box;
-    addLog(state, actor, 'PRICE_UPDATED', `${product.name}: ${money(product.price)}/kg`);
+    addLog(state, actor, 'PRICE_UPDATED', `${product.name}: ${unitAllowed ? `${money(product.unitPrice)}/unit` : `${money(product.price)}/kg`}`);
     return { ok: true };
   });
 });
@@ -486,7 +490,7 @@ app.post('/api/batches', async (req, res) => {
       ...(box ? { box } : {})
     };
     state.batches.push(batch);
-    addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${kg(grams)} of ${product.name}`);
+    addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${unitCount ? units(unitCount) : kg(grams)} of ${product.name}`);
     return { ok: true };
   });
 });
@@ -610,7 +614,7 @@ app.post('/api/batches/:id/write-off', async (req, res) => {
     const batch = state.batches.find(candidate => candidate.id === req.params.id);
     if (!batch) throw new Error('Batch not found.');
     const product = productById(state, batch.product);
-    addLog(state, actor, 'STOCK_REMOVED', `${batch.code}: ${kg(batch.left)} of ${product.name} expired`);
+    addLog(state, actor, 'STOCK_REMOVED', `${batch.code}: ${batch.unitCount ? units(batch.unitLeft || 0) : kg(batch.left)} of ${product.name} expired`);
     batch.left = 0;
     batch.unitLeft = 0;
     return { ok: true };
