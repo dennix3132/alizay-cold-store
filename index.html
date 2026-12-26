@@ -293,13 +293,18 @@ function rankedProducts(query){
       return match(a)-match(b)||a.name.localeCompare(b.name);
     });
 }
+/* price and stock shown beside each product in the search list */
+function priceAndStock(p){
+  const unitProduct=(p.category||'').toLowerCase()==='sausages'||(p.name||'').toLowerCase().includes('gizzard');
+  return unitProduct?`${money(p.unitPrice||0)}/unit · ${availableUnits(p.id)} units`:`${money(p.price)}/kg · ${kg(available(p.id))}`;
+}
 function showSaleProducts(){
   const f=saleForm();
   if(!f)return;
   const menu=$('#sale-product-menu');
   if(!menu)return;
   const matches=rankedProducts(f.product.value);
-  menu.innerHTML=matches.map(p=>`<button type="button" class="product-option" onmousedown="selectSaleProduct('${esc(p.id)}')">${esc(p.name)}${p.brand?` · ${esc(p.brand)}`:''} · ${money(p.price)}/kg · ${kg(available(p.id))}</button>`).join('');
+  menu.innerHTML=matches.map(p=>`<button type="button" class="product-option" onmousedown="selectSaleProduct('${esc(p.id)}')">${esc(p.name)}${p.brand?` · ${esc(p.brand)}`:''} · ${priceAndStock(p)}</button>`).join('');
   menu.style.display=matches.length?'block':'none';
 }
 function selectSaleProduct(id){
@@ -332,7 +337,7 @@ function fillProducts(){
       return ar-br||a.name.localeCompare(b.name);
     });
   const saleList=$('#saleplist');
-  if(saleList)saleList.innerHTML=matches.map(p=>`<option value="${esc(p.name)}">${esc(p.brand||'')}${p.brand?' · ':''}${money(p.price)}/kg · ${kg(available(p.id))}</option>`).join('');
+  if(saleList)saleList.innerHTML=matches.map(p=>`<option value="${esc(p.name)}">${esc(p.brand||'')}${p.brand?' · ':''}${priceAndStock(p)}</option>`).join('');
   if(typeof preview==='function')preview();
 }
 /* exact name or SKU, otherwise the only product containing what was typed */
