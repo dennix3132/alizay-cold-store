@@ -9,8 +9,12 @@ const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 const DATABASE_PATH = process.env.DATABASE_PATH || path.join(DATA_DIR, 'alizay.sqlite');
 const DATABASE_URL = process.env.DATABASE_URL;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+const SETUP_CODE = process.env.SETUP_CODE || '';
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 5;
 const blank = () => ({
   users: [],
   products: [],
@@ -26,50 +30,38 @@ const blank = () => ({
     footer: 'Thank you for your business!'
   }
 });
-const pool = DATABASE_URL ? new Pool({ connectionString: DATABASE_URL }) : null;
-let stateCache = blank();
-let stateWriteQueue = Promise.resolve();
-const sessionCache = new Map();
-const loginAttempts = new Map();
-const loginAttemptCleanup = setInterval(() => {
-  const now = Date.now();
-  for (const [key, attempt] of loginAttempts) {
-    if (attempt.blockedUntil > 0 && attempt.blockedUntil <= now) loginAttempts.delete(key);
-    else if (attempt.blockedUntil === 0 && attempt.lastAt && now - attempt.lastAt >= 15 * 60 * 1000) loginAttempts.delete(key);
-  }
-}, 60 * 1000);
-loginAttemptCleanup.unref();
+const pool = DATABASE_URL
+  ? new Pool({ connectionString: DATABASE_URL, max: 5, connectionTimeoutMillis: 10000 })
+  : null;
+// Without this handler, a dropped idle connection would crash the process.
+pool?.on('error', err => console.error('PostgreSQL idle connection error:', err.message));
 
-function readState() {
-  return stateCache;
+// Several copies of this server can run at once, so records are always read from
+// PostgreSQL and never kept in memory between requests.
+async function readState() {
+  const { rows } = await pool.query('SELECT value FROM app_state WHERE id = 1');
+  if (!rows.length) throw new Error('The app_state record is missing.');
+  return rows[0].value;
 }
 
-function publicState() {
-  const state = readState();
+async function readUsers() {
+  const { rows } = await pool.query("SELECT value->'users' AS users FROM app_state WHERE id = 1");
+  if (!rows.length) throw new Error('The app_state record is missing.');
+  return rows[0].users;
+}
+
+function publicState(state) {
   return {
     ...state,
     users: state.users.map(({ salt, hash, ...user }) => user)
   };
 }
 
-async function writeState(state) {
-  stateWriteQueue = stateWriteQueue
-    .then(() => pool.query(`
-      INSERT INTO app_state (id, value, updated_at)
-      VALUES (1, $1::jsonb, $2)
-      ON CONFLICT (id) DO UPDATE
-      SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
-    `, [JSON.stringify(state), Date.now()]))
-    .catch(err => {
-      console.error('PostgreSQL state write failed:', err);
-      throw err;
-    });
-  await stateWriteQueue;
-}
-
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '2mb' }));
+// Vercel's proxy supplies the visitor's address, which the login limit relies on.
+if (process.env.VERCEL) app.set('trust proxy', 1);
+app.use(express.json({ limit: '4mb' }));
 
 function uid() {
   return `${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
@@ -112,15 +104,18 @@ function signSession(userId) {
   return `${payload}.${signature}`;
 }
 
-function verifySession(token) {
+async function verifySession(token) {
   if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [userId, expires, signature] = parts;
   const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`${userId}.${expires}`).digest('hex');
   if (!safeEqual(signature, expected) || Number(expires) <= Date.now()) return null;
-  const cached = sessionCache.get(token);
-  return cached && cached.expiresAt > Date.now() ? cached.userId : null;
+  const { rows } = await pool.query(
+    'SELECT user_id FROM sessions WHERE token = $1 AND expires_at > $2',
+    [token, Date.now()]
+  );
+  return rows[0]?.user_id || null;
 }
 
 function parseCookies(header = '') {
@@ -130,43 +125,46 @@ function parseCookies(header = '') {
   }));
 }
 
-function setSession(res, userId) {
+async function setSession(res, userId) {
   const token = signSession(userId);
-  const expiresAt = Date.now() + SESSION_TTL_MS;
-  sessionCache.set(token, { userId, expiresAt });
-  pool.query(
-    'INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)',
-    [token, userId, expiresAt]
-  ).catch(err => console.error('PostgreSQL session write failed:', err));
-  res.setHeader('Set-Cookie', `alizay_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
+  await pool.query(
+    'INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3) ON CONFLICT (token) DO NOTHING',
+    [token, userId, Date.now() + SESSION_TTL_MS]
+  );
+  res.setHeader('Set-Cookie', `alizay_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${IS_PRODUCTION ? '; Secure' : ''}`);
 }
 
-function clearSession(req, res) {
+async function clearSession(req, res) {
   const token = parseCookies(req.headers.cookie).alizay_session;
-  if (token) {
-    sessionCache.delete(token);
-    pool.query('DELETE FROM sessions WHERE token = $1', [token])
-      .catch(err => console.error('PostgreSQL session delete failed:', err));
-  }
+  if (token) await pool.query('DELETE FROM sessions WHERE token = $1', [token]);
   res.setHeader('Set-Cookie', 'alizay_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
 }
 
-async function revokeSessions(userId) {
-  for (const [token, session] of sessionCache) {
-    if (session.userId === userId) sessionCache.delete(token);
-  }
-  await pool.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+// Counts the attempt before the password is checked, so parallel guesses cannot slip past.
+async function countLoginAttempt(key) {
+  const now = Date.now();
+  const { rows } = await pool.query(`
+    INSERT INTO login_attempts AS a (key, count, last_at) VALUES ($1, 1, $2)
+    ON CONFLICT (key) DO UPDATE SET
+      count = CASE WHEN a.last_at <= $3 THEN 1 ELSE LEAST(a.count + 1, $4::int + 1) END,
+      last_at = CASE WHEN a.last_at > $3 AND a.count >= $4::int THEN a.last_at ELSE $2 END
+    RETURNING count, last_at
+  `, [key, now, now - LOGIN_WINDOW_MS, MAX_LOGIN_ATTEMPTS]);
+  return {
+    count: rows[0].count,
+    retryAfterSeconds: Math.max(1, Math.ceil((Number(rows[0].last_at) + LOGIN_WINDOW_MS - now) / 1000))
+  };
 }
 
-function requestUser(req) {
-  const userId = verifySession(parseCookies(req.headers.cookie).alizay_session);
+async function requestUser(req) {
+  const userId = await verifySession(parseCookies(req.headers.cookie).alizay_session);
   if (!userId) return null;
-  const user = readState().users.find(candidate => candidate.id === userId && candidate.active);
-  return user || null;
+  const users = await readUsers();
+  return users.find(candidate => candidate.id === userId && candidate.active) || null;
 }
 
-function requireUser(req, res) {
-  const user = requestUser(req);
+async function requireUser(req, res) {
+  const user = await requestUser(req);
   if (!user) {
     res.status(401).json({ error: 'Please log in again.' });
     return null;
@@ -174,8 +172,8 @@ function requireUser(req, res) {
   return user;
 }
 
-function requireAdmin(req, res) {
-  const user = requireUser(req, res);
+async function requireAdmin(req, res) {
+  const user = await requireUser(req, res);
   if (!user) return null;
   if (user.role !== 'ADMIN') {
     res.status(403).json({ error: 'Admin access is required.' });
@@ -235,50 +233,69 @@ function availableUnits(state, productId) {
     .reduce((total, batch) => total + batch.unitLeft, 0);
 }
 
-let mutationQueue = Promise.resolve();
-
-function transaction(req, res, mutation) {
-  mutationQueue = mutationQueue.then(async () => {
+// Locks the shop record while it changes, so two sales can never overwrite each other.
+// The response is only sent once PostgreSQL has confirmed the save.
+async function transaction(req, res, mutation, { revokeSessionsFor } = {}) {
+  let client;
+  let result;
+  let broken;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query('SELECT value FROM app_state WHERE id = 1 FOR UPDATE');
+    if (!rows.length) throw new Error('The app_state record is missing.');
+    const state = rows[0].value;
     try {
-      const state = readState();
-      const snapshot = JSON.parse(JSON.stringify(state));
-      const result = mutation(snapshot);
-      stateCache = snapshot;
-      await writeState(snapshot);
-      res.json(result);
+      result = mutation(state);
     } catch (err) {
-      error(res, 400, err.message || 'The request could not be completed.');
+      await client.query('ROLLBACK');
+      return error(res, 400, err.message || 'The request could not be completed.');
     }
-  }).catch(() => {});
+    await client.query(
+      'UPDATE app_state SET value = $1::jsonb, updated_at = $2 WHERE id = 1',
+      [JSON.stringify(state), Date.now()]
+    );
+    if (revokeSessionsFor) await client.query('DELETE FROM sessions WHERE user_id = $1', [revokeSessionsFor]);
+    await client.query('COMMIT');
+  } catch (err) {
+    broken = err;
+    console.error('PostgreSQL save failed:', err);
+    return error(res, 503, 'The save could not be confirmed. Reload the page and check your records before trying again.');
+  } finally {
+    // A connection that failed part-way is discarded, which also rolls back its work.
+    client?.release(broken);
+  }
+  res.json(result);
 }
 
-app.get('/api/state', (req, res) => {
-  const user = requireUser(req, res);
+app.get('/api/state', async (req, res) => {
+  const user = await requireUser(req, res);
   if (!user) return;
-  res.json(publicState());
+  res.json(publicState(await readState()));
 });
 
-app.get('/api/session', (req, res) => {
-  const user = requestUser(req);
-  const state = readState();
+app.get('/api/session', async (req, res) => {
+  const user = await requestUser(req);
+  const users = await readUsers();
   res.json({
     user: user ? { id: user.id, name: user.name, username: user.username, role: user.role } : null,
-    needsSetup: state.users.length === 0
+    needsSetup: users.length === 0,
+    setupCodeRequired: users.length === 0 && (IS_PRODUCTION || Boolean(SETUP_CODE))
   });
 });
 
-app.post('/api/auth/setup', (req, res) => {
+app.post('/api/auth/setup', async (req, res) => {
   try {
-    const state = readState();
-    if (state.users.length) return error(res, 409, 'An admin account already exists.');
+    if (IS_PRODUCTION && !SETUP_CODE) return error(res, 403, 'Set SETUP_CODE on the server before creating the admin account.');
+    if (SETUP_CODE && !safeEqual(String(req.body.setupCode || ''), SETUP_CODE)) return error(res, 403, 'Wrong setup code.');
     const name = validateText(req.body.name, 'Name');
     const username = validateText(req.body.username, 'Username', 50).toLowerCase();
     const password = String(req.body.password || '');
     if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
-    if (state.users.some(user => user.username.toLowerCase() === username)) return error(res, 409, 'That username is taken.');
     const user = { id: uid(), name, username, role: 'ADMIN', phone: '', salt: crypto.randomBytes(16).toString('hex'), hash: '', active: true };
     user.hash = hashPassword(password, user.salt);
-    transaction(req, res, state => {
+    return transaction(req, res, state => {
+      if (state.users.length) throw new Error('An admin account already exists.');
       state.users.push(user);
       addLog(state, user, 'INITIAL_ADMIN_CREATED', `${name} created as the first admin`);
       return { user: { id: user.id, name, username, role: user.role } };
@@ -288,55 +305,45 @@ app.post('/api/auth/setup', (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
+  let username;
   try {
-    const username = validateText(req.body.username, 'Username', 50).toLowerCase();
-    const password = String(req.body.password || '');
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const attemptKey = `${ip}:${username}`;
-    const now = Date.now();
-    const attempts = loginAttempts.get(attemptKey);
-    if (attempts?.blockedUntil > now) {
-      const retryAfterSeconds = Math.ceil((attempts.blockedUntil - now) / 1000);
-      res.setHeader('Retry-After', String(retryAfterSeconds));
-      return error(res, 429, 'Too many login attempts. Try again later.');
-    }
-    if (attempts?.blockedUntil && attempts.blockedUntil <= now) loginAttempts.delete(attemptKey);
-    const state = readState();
-    const user = state.users.find(candidate => candidate.username.toLowerCase() === username);
-    if (!user || !user.active || !safeEqual(user.hash, hashPassword(password, user.salt))) {
-      const current = loginAttempts.get(attemptKey) || { count: 0, blockedUntil: 0, lastAt: now };
-      current.count += 1;
-      current.lastAt = now;
-      if (current.count >= 5) {
-        current.blockedUntil = now + 15 * 60 * 1000;
-      }
-      loginAttempts.set(attemptKey, current);
-      if (current.blockedUntil > now) res.setHeader('Retry-After', '900');
-      return error(res, 401, 'Wrong username or password.');
-    }
-    loginAttempts.delete(attemptKey);
-    setSession(res, user.id);
-    res.json({ user: { id: user.id, name: user.name, username: user.username, role: user.role } });
+    username = validateText(req.body.username, 'Username', 50).toLowerCase();
   } catch (err) {
-    error(res, 400, err.message);
+    return error(res, 400, err.message);
   }
+  const password = String(req.body.password || '');
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const attemptKey = `${ip}:${username}`;
+  const attempt = await countLoginAttempt(attemptKey);
+  if (attempt.count > MAX_LOGIN_ATTEMPTS) {
+    res.setHeader('Retry-After', String(attempt.retryAfterSeconds));
+    return error(res, 429, 'Too many login attempts. Try again later.');
+  }
+  const user = (await readUsers()).find(candidate => candidate.username.toLowerCase() === username);
+  if (!user || !user.active || !safeEqual(user.hash, hashPassword(password, user.salt))) {
+    if (attempt.count >= MAX_LOGIN_ATTEMPTS) res.setHeader('Retry-After', String(attempt.retryAfterSeconds));
+    return error(res, 401, 'Wrong username or password.');
+  }
+  await pool.query('DELETE FROM login_attempts WHERE key = $1', [attemptKey]);
+  await setSession(res, user.id);
+  res.json({ user: { id: user.id, name: user.name, username: user.username, role: user.role } });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  clearSession(req, res);
+app.post('/api/auth/logout', async (req, res) => {
+  await clearSession(req, res);
   res.status(204).end();
 });
 
-app.post('/api/users', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.post('/api/users', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   const name = validateText(req.body.name, 'Name');
   const username = validateText(req.body.username, 'Username', 50).toLowerCase();
   const password = String(req.body.password || '');
   const role = req.body.role === 'ADMIN' ? 'ADMIN' : 'STAFF';
   if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     if (state.users.some(user => user.username.toLowerCase() === username)) throw new Error('That username is taken.');
     const user = { id: uid(), name, username, role, phone: String(req.body.phone || '').trim(), salt: crypto.randomBytes(16).toString('hex'), hash: '', active: true };
     user.hash = hashPassword(password, user.salt);
@@ -347,57 +354,42 @@ app.post('/api/users', (req, res) => {
 });
 
 app.patch('/api/users/:id/password', async (req, res) => {
-  const actor = requireAdmin(req, res);
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   const password = String(req.body.password || '');
   if (password.length < 6) return error(res, 400, 'Password needs at least 6 characters.');
-  try {
-    await revokeSessions(req.params.id);
-  } catch (err) {
-    return error(res, 500, 'Could not revoke existing sessions.');
-  }
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const user = state.users.find(candidate => candidate.id === req.params.id);
     if (!user) throw new Error('Account not found.');
     user.salt = crypto.randomBytes(16).toString('hex');
     user.hash = hashPassword(password, user.salt);
     addLog(state, actor, 'PASSWORD_CHANGED', user.name);
     return { ok: true };
-  });
+  }, { revokeSessionsFor: req.params.id });
 });
 
 app.patch('/api/users/:id/toggle', async (req, res) => {
-  const actor = requireAdmin(req, res);
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   if (actor.id === req.params.id) return error(res, 400, 'You cannot disable your own account.');
-  let disabling = false;
-  const target = readState().users.find(candidate => candidate.id === req.params.id);
-  if (target?.active) disabling = true;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const user = state.users.find(candidate => candidate.id === req.params.id);
     if (!user) throw new Error('Account not found.');
     user.active = !user.active;
     addLog(state, actor, user.active ? 'ACCOUNT_ENABLED' : 'ACCOUNT_DISABLED', user.name);
     return { ok: true };
-  });
-  if (disabling) {
-    try {
-      await revokeSessions(req.params.id);
-    } catch (err) {
-      console.error('Could not revoke disabled account sessions:', err);
-    }
-  }
+  }, { revokeSessionsFor: req.params.id });
 });
 
-app.put('/api/products/:id', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.put('/api/products/:id', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   const category = validateText(req.body.category, 'Category', 50);
   const price = req.body.price ? Math.round(positiveNumber(req.body.price, 'price') * 100) : 0;
   const unitPrice = req.body.unitPrice ? Math.round(positiveNumber(req.body.unitPrice, 'unit price') * 100) : 0;
   const boxPrice = req.body.boxPrice ? Math.round(positiveNumber(req.body.boxPrice, 'box price') * 100) : 0;
   const box = req.body.box ? Math.round(positiveNumber(req.body.box, 'box weight') * 1000) : 0;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const product = productById(state, req.params.id);
     product.category = category;
     const unitAllowed=category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
@@ -411,8 +403,8 @@ app.put('/api/products/:id', (req, res) => {
   });
 });
 
-app.post('/api/batches', (req, res) => {
-  const actor = requireUser(req, res);
+app.post('/api/batches', async (req, res) => {
+  const actor = await requireUser(req, res);
   if (!actor) return;
   const name = validateText(req.body.product, 'Product');
   const invoice = validateText(req.body.invoice, 'Invoice number', 100);
@@ -424,7 +416,7 @@ app.post('/api/batches', (req, res) => {
   if (!received || !expiry || expiry < day() || expiry < received) return error(res, 400, 'The expiry date has already passed or is before the received date.');
   const unit = ['box','unit'].includes(req.body.unit) ? req.body.unit : 'kg';
   if(unit === 'unit'){
-    const existingProduct=readState().products.find(candidate=>candidate.name.toLowerCase()===name.toLowerCase());
+    const existingProduct=(await readState()).products.find(candidate=>candidate.name.toLowerCase()===name.toLowerCase());
     const category=existingProduct?.category||req.body.category||'';
     const unitProduct=String(category).toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard');
     if(!unitProduct){
@@ -439,7 +431,7 @@ app.post('/api/batches', (req, res) => {
   if (unit === 'unit' && unitCount !== quantity) return error(res, 400, 'Enter a whole number of units.');
   const grams = unit === 'unit' ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
   if (unit !== 'unit' && !grams) return error(res, 400, 'Quantity is too small.');
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     if (state.batches.some(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase())) {
       throw new Error('That invoice number has already been used.');
     }
@@ -499,12 +491,12 @@ app.post('/api/batches', (req, res) => {
   });
 });
 
-app.post('/api/sales', (req, res) => {
-  const actor = requireUser(req, res);
+app.post('/api/sales', async (req, res) => {
+  const actor = await requireUser(req, res);
   if (!actor) return;
   const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
   if (!lines.length) return error(res, 400, 'Add at least one product.');
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     let cost = 0;
     let total = 0;
     for (const line of [...lines].sort((a, b) => Number(!!b.box) - Number(!!a.box))) {
@@ -593,10 +585,10 @@ app.post('/api/sales', (req, res) => {
   });
 });
 
-app.post('/api/sales/:id/void', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.post('/api/sales/:id/void', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const sale = state.sales.find(candidate => candidate.id === req.params.id);
     if (!sale || sale.voided) throw new Error('Already cancelled.');
     sale.voided = true;
@@ -611,10 +603,10 @@ app.post('/api/sales/:id/void', (req, res) => {
   });
 });
 
-app.post('/api/batches/:id/write-off', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.post('/api/batches/:id/write-off', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const batch = state.batches.find(candidate => candidate.id === req.params.id);
     if (!batch) throw new Error('Batch not found.');
     const product = productById(state, batch.product);
@@ -625,10 +617,10 @@ app.post('/api/batches/:id/write-off', (req, res) => {
   });
 });
 
-app.put('/api/shop', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.put('/api/shop', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     state.shop = {
       name: validateText(req.body.name, 'Shop name', 100),
       address: String(req.body.address || '').trim().slice(0, 200),
@@ -651,10 +643,10 @@ const SAMPLES = [
   ['Sausages', 'Sausages', 30, 39, 5, 10, 100]
 ];
 
-app.post('/api/test-data', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.post('/api/test-data', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     if (state.products.some(product => product.sample)) throw new Error('Test products are already loaded.');
     let count = 0;
     for (const [name, category, cost, price, boxKg, boxes, life] of SAMPLES) {
@@ -689,10 +681,10 @@ app.post('/api/test-data', (req, res) => {
   });
 });
 
-app.delete('/api/test-data', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.delete('/api/test-data', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     const testIds = new Set(state.products.filter(product => product.sample).map(product => product.id));
     const removedSales = state.sales.filter(sale => sale.items.some(item => testIds.has(item.product)));
     for (const sale of removedSales) {
@@ -715,25 +707,25 @@ app.delete('/api/test-data', (req, res) => {
   });
 });
 
-app.post('/api/restore', (req, res) => {
-  const actor = requireAdmin(req, res);
+app.post('/api/restore', async (req, res) => {
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   const backup = req.body;
   const arrays = ['users', 'products', 'batches', 'sales', 'log', 'suppliers'];
   if (!arrays.every(key => Array.isArray(backup[key])) || !backup.shop || !backup.users.some(user => user.role === 'ADMIN' && user.active)) {
     return error(res, 400, 'This is not an Alizay backup file.');
   }
-  transaction(req, res, state => {
+  await transaction(req, res, state => {
     Object.assign(state, backup);
     addLog(state, actor, 'BACKUP_RESTORED', 'A backup replaced the current records');
     return { ok: true };
   });
 });
 
-app.get('/api/backup', (req, res) => {
-  const user = requireAdmin(req, res);
+app.get('/api/backup', async (req, res) => {
+  const user = await requireAdmin(req, res);
   if (!user) return;
-  res.json(readState());
+  res.json(await readState());
 });
 
 app.get('/', (req, res) => {
@@ -751,47 +743,61 @@ app.use((err, req, res, next) => {
   error(res, 500, 'Unexpected server error.');
 });
 
+function readSqliteState() {
+  if (!fs.existsSync(DATABASE_PATH)) return null;
+  try {
+    const sqlite = new DatabaseSync(DATABASE_PATH);
+    const row = sqlite.prepare('SELECT value FROM app_state WHERE id = 1').get();
+    sqlite.close();
+    return row ? JSON.parse(row.value) : null;
+  } catch (err) {
+    console.error('Could not read the SQLite database for migration:', err);
+    return null;
+  }
+}
+
 async function initializeDatabase() {
   if (!DATABASE_URL) throw new Error('DATABASE_URL is required. Set it to your PostgreSQL connection URL.');
+  if (IS_PRODUCTION && !process.env.SESSION_SECRET) throw new Error('SESSION_SECRET is required in production.');
 
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS app_state (
-      id SMALLINT PRIMARY KEY CHECK (id = 1),
-      value JSONB NOT NULL,
-      updated_at BIGINT NOT NULL
-    )
-  `);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS sessions (
-      token TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      expires_at BIGINT NOT NULL
-    )
-  `);
-
-  const stateRow = await pool.query('SELECT value FROM app_state WHERE id = 1');
-  if (stateRow.rowCount) {
-    stateCache = stateRow.rows[0].value;
-  } else {
-    let migrated = blank();
-    if (fs.existsSync(DATABASE_PATH)) {
-      try {
-        const sqlite = new DatabaseSync(DATABASE_PATH);
-        const row = sqlite.prepare('SELECT value FROM app_state WHERE id = 1').get();
-        if (row) migrated = JSON.parse(row.value);
-        sqlite.close();
-      } catch (err) {
-        console.error('Could not read the SQLite database for migration:', err);
-      }
+  const client = await pool.connect();
+  let broken;
+  try {
+    await client.query('BEGIN');
+    // Only one server copy prepares the tables at a time.
+    await client.query('SELECT pg_advisory_xact_lock(724501)');
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS app_state (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        value JSONB NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS login_attempts (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        last_at BIGINT NOT NULL
+      );
+    `);
+    const existing = await client.query('SELECT 1 FROM app_state WHERE id = 1');
+    if (!existing.rowCount) {
+      await client.query(
+        'INSERT INTO app_state (id, value, updated_at) VALUES (1, $1::jsonb, $2)',
+        [JSON.stringify(readSqliteState() || blank()), Date.now()]
+      );
     }
-    stateCache = migrated;
-    await writeState(stateCache);
-  }
-
-  await pool.query('DELETE FROM sessions WHERE expires_at <= $1', [Date.now()]);
-  const sessionRows = await pool.query('SELECT token, user_id, expires_at FROM sessions');
-  for (const session of sessionRows.rows) {
-    sessionCache.set(session.token, { userId: session.user_id, expiresAt: Number(session.expires_at) });
+    await client.query('DELETE FROM sessions WHERE expires_at <= $1', [Date.now()]);
+    await client.query('DELETE FROM login_attempts WHERE last_at <= $1', [Date.now() - LOGIN_WINDOW_MS]);
+    await client.query('COMMIT');
+  } catch (err) {
+    broken = err;
+    throw err;
+  } finally {
+    client.release(broken);
   }
 }
 
