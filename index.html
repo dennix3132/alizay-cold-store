@@ -271,7 +271,7 @@ settings(){
   const s=db.shop;
   return titled('Settings',`<form class="panel" data-form="shop"><h2>Receipt details</h2><div class="row">${field('Shop name','name','text',`value="${esc(s.name)}" required`)}${field('Address / location','address','text',`value="${esc(s.address)}"`)}${field('Phone','phone','text',`value="${esc(s.phone)}"`)}${field('Message at bottom','footer','text',`value="${esc(s.footer)}"`)}</div><button class="btn">Save</button></form>
   <div class="panel"><h2>Test data</h2><p class="muted">Sample fish, chicken, turkey, meat and sausages with made-up cost and selling prices. Remove them before recording real sales.</p>${db.products.some(p=>p.sample)?'<button class="btn danger" onclick="removeSamples()">Remove test products</button>':'<button class="btn add" onclick="loadSamples()">Load test products</button>'}</div>
-  <div class="panel"><h2>Backup</h2><p class="muted">Your records are saved inside this browser on this computer. Download a backup at the end of every day and keep it on a flash drive or in Google Drive.</p><button class="btn" onclick="backup()">Download backup</button><label style="margin-top:20px">Restore from a backup (replaces all current records)<input type="file" accept=".json" onchange="restore(this)"></label></div>`);
+  <div class="panel"><h2>Backup</h2><p class="muted">Your records are saved in the online database, so you can log in from any device. Download a backup at the end of every day and keep it on a flash drive or in Google Drive.</p><button class="btn" onclick="backup()">Download backup</button><label style="margin-top:20px">Restore from a backup (replaces all current records)<input type="file" accept=".json" onchange="restore(this)"></label></div>`);
 }};
 
 /* ---- Sales ---- */
@@ -425,7 +425,7 @@ function fillReceipt(id){
   const sh=db.shop, line=(a,b)=>`<div class="l"><span>${a}</span><span>${b}</span></div>`;
   receipt.innerHTML=`<h3>${esc(sh.name)}</h3><div class="c">${esc(sh.address)}${sh.phone?'<br>Tel: '+esc(sh.phone):''}</div><hr>
   ${line('Receipt',s.no)}${line('Date',new Date(s.at).toLocaleDateString('en-GB')+' '+time(s.at))}${line('Cashier',esc(s.cashier))}${line('Customer',esc(s.customer))}<hr>
-  ${s.items.map(i=>`<div>${esc(i.name)}</div>${line(`${i.qtyText}${i.qtyText.includes('box')?` (${kg(i.grams)})`:''} @ ${money(i.price)}/kg`,money(i.amount))}`).join('')}<hr>
+  ${s.items.map(i=>`<div>${esc(i.name)}</div>${line(`${i.qtyText}${i.qtyText.includes('box')?` (${kg(i.grams)})`:''} @ ${money(i.price)}/${i.units?'unit':'kg'}`,money(i.amount))}`).join('')}<hr>
   <b>${line('TOTAL',money(s.total))}</b>${line('Paid ('+s.payment+')',money(s.paid))}${line('Change',money(s.paid-s.total))}<hr><div class="c">${esc(sh.footer)}</div>`;
 }
 function closeReceipt(){$('#overlay').style.display='none'}
