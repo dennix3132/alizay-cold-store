@@ -22,11 +22,16 @@ On the first PostgreSQL startup, the app creates its tables and migrates existin
 
 ## Production
 
-Set these environment variables before starting:
+All records are stored in PostgreSQL. Several copies of the server can safely run at once, so the app can be hosted on Vercel or on any Node host.
 
-- `PORT`: listening port (default `3000`)
-- `DATABASE_PATH`: location of the SQLite database file
-- `SESSION_SECRET`: a long random secret; keep it stable across restarts
-- `NODE_ENV=production`: enables the Secure session cookie
+Set these environment variables:
 
-The server stores all records in SQLite and serves the website. Deploy it to a Node hosting service with persistent disk storage. Do not deploy to a host that deletes files on restart unless you mount persistent storage at `DATABASE_PATH`.
+- `DATABASE_URL`: PostgreSQL connection URL (on Vercel, use the provider's pooled connection URL)
+- `SESSION_SECRET`: a long random secret; keep it stable, because changing it logs everyone out
+- `SETUP_CODE`: a long random code that must be entered to create the first admin account; it has no effect once an account exists
+- `NODE_ENV=production`: enables the Secure session cookie and makes the two secrets above mandatory (always on when running on Vercel)
+- `PORT`: listening port (default `3000`; not needed on Vercel)
+
+Never commit these values. Use a separate database for preview deployments so tests cannot change real shop records.
+
+Do not run `npm run migrate-postgres` as part of a deployment. The app does not use the tables it fills.

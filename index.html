@@ -128,7 +128,7 @@ const day=(d=new Date())=>{d=new Date(d);return `${d.getFullYear()}-${String(d.g
 const time=t=>new Date(t).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
 const daysLeft=e=>Math.round((Date.parse(e)-Date.parse(day()))/864e5);
 const blank=()=>({users:[],products:[],batches:[],sales:[],log:[],suppliers:['Warehouse'],nextReceipt:1,shop:{name:'ALIZAY COLD STORE',address:'',phone:'',footer:'Thank you for your business!'}});
-let db=blank(), me=null, setupNeeded=true, page='home', cart=[], profitDay=day(), lastSale=sessionStorage.getItem('alizay-last');
+let db=blank(), me=null, setupNeeded=true, setupCodeNeeded=false, page='home', cart=[], profitDay=day(), lastSale=sessionStorage.getItem('alizay-last');
 
 async function api(path,options={}){
   const response=await fetch(path,{credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});
@@ -197,7 +197,7 @@ function authView(){
   $('main').className='';
   const first=setupNeeded;
   $('main').innerHTML=`<form class="panel auth" data-form="${first?'setup':'login'}"><h2>${first?'Create the admin account':'Log in'}</h2><p class="muted">${first?'This is the owner account. Keep the password safe, it cannot be recovered.':'Alizay Cold Store'}</p>
-  ${first?field('Full name','name','text','required'):''}${field('Username','username','text','required autocomplete="username"')}${field('Password','password','password','required minlength="6"')}
+  ${first?field('Full name','name','text','required'):''}${field('Username','username','text','required autocomplete="username"')}${field('Password','password','password','required minlength="6"')}${first&&setupCodeNeeded?field('Setup code','setupCode','password','required autocomplete="off"'):''}
   <button class="btn${first?' add':''}">${first?'Create account':'Log in'}</button></form>`;
 }
 
@@ -573,7 +573,7 @@ function savePrice(id){
 async function addUser(f,first){
   const name=f.name.value.trim(), username=f.username.value.trim(), pw=f.password.value;
   need(name&&username,'Enter a name and username.'); need(pw.length>=6,'Password needs at least 6 characters.');
-  const data=await api(first?'/api/auth/setup':'/api/users',{method:'POST',body:JSON.stringify({name,username,password:pw,role:f.role?.value,phone:f.phone?.value})});
+  const data=await api(first?'/api/auth/setup':'/api/users',{method:'POST',body:JSON.stringify({name,username,password:pw,role:f.role?.value,phone:f.phone?.value,setupCode:f.setupCode?.value})});
   if(first){
     me=null;
     setupNeeded=false;
@@ -645,6 +645,7 @@ async function start(){
     const session=await api('/api/session');
     me=session.user?.id||null;
     setupNeeded=Boolean(session.needsSetup);
+    setupCodeNeeded=Boolean(session.setupCodeRequired);
     await render();
   }catch(e){$('main').innerHTML=`<div class="panel"><h1>Could not connect to the server</h1><p class="muted">${esc(e.message)}</p><p>Make sure the Alizay server is running on port 3000, then reload this page.</p><button class="btn" onclick="location.reload()">Try again</button></div>`;}
 }
