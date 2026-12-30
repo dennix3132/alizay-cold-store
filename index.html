@@ -347,11 +347,13 @@ function validateReceiveForm(form){
   if(!form.invoice.value.trim())markFormErrors(form,['invoice'],'Enter the invoice number.');
   if(!form.qty.value||Number(form.qty.value)<=0)markFormErrors(form,['qty'],'Enter a valid quantity.');
   if(!form.cost.value||Number(form.cost.value)<=0)markFormErrors(form,['cost'],'Enter the cost.');
-  if(form.unit.value==='box'){
+  const unitProduct=isUnit({category:existing?.category||form.category?.value,name:form.product.value});
+  if(unitProduct&&form.unit.value==='box'&&!(Number.isInteger(Number(form.unitsPerBox.value))&&Number(form.unitsPerBox.value)>0))markFormErrors(form,['unitsPerBox'],'Enter how many units are in one box.');
+  if(!unitProduct&&form.unit.value==='box'){
     if(!form.boxsize?.value)markFormErrors(form,['boxsize'],'Choose the weight of one box.');
     if(form.boxsize.value==='other'&&(!form.boxkg?.value||Number(form.boxkg.value)<=0))markFormErrors(form,['boxkg'],'Enter the box weight.');
   }
-  if(form.unit.value==='unit'){
+  if(unitProduct){
     if(!form.unitPrice?.value||Number(form.unitPrice.value)<=0)markFormErrors(form,['unitPrice'],'Enter the selling price per unit.');
   }
 }
@@ -386,6 +388,22 @@ const stockStatus=(pid)=>{
   if((unitProduct&&quantity<=10)||( !unitProduct&&quantity>0&&quantity<10000))return{label:'Almost out of stock',className:'stock-low'};
   return{label:'In stock',className:'stock-in'};
 };
+/* sausages and gizzard are counted in units; a box of them holds a number of units */
+const isUnit=p=>Boolean(p)&&((p.category||'').toLowerCase()==='sausages'||(p.name||'').toLowerCase().includes('gizzard'));
+const unitBoxPrice=p=>p.boxPrice||(p.unitsPerBox||0)*(p.unitPrice||0);
+const unitsText=n=>`${n} ${n===1?'unit':'units'}`;
+const saleUnits=p=>isUnit(p)
+  ?[['unit','Units'],['box','Box'],...(p.price>0&&available(p.id)>0?[['kg','Kilograms'],['half','Half kilogram']]:[])]
+  :[['kg','Kilograms'],['half','Half kilogram'],['box','Box']];
+/* a sale line for units, or for whole boxes of units; amounts round up as the server charges them */
+function unitLine(p,q,asBox){
+  need(p.unitPrice>0,`Set a selling price per unit for ${p.name} first (Product prices).`);
+  need(!asBox||p.unitsPerBox>0,`Set how many units are in a box of ${p.name} first (Product prices).`);
+  need(Number.isInteger(q),`Use a whole number of ${asBox?'boxes':'units'}.`);
+  const units=asBox?q*p.unitsPerBox:q;
+  return {product:p.id,name:p.name,units,grams:0,box:0,unitBoxes:asBox?q:0,unitsPerBox:asBox?p.unitsPerBox:0,boxPrice:asBox?unitBoxPrice(p):0,price:p.unitPrice,unitPrice:p.unitPrice,
+    qtyText:asBox?`${q} ${q===1?'box':'boxes'} (${unitsText(units)})`:unitsText(units),amount:roundedPurchase(asBox?q*unitBoxPrice(p):units*p.unitPrice)};
+}
 const boxSizes=pid=>[...new Set(liveBatches(pid).map(boxOf).filter(Boolean))].sort((a,b)=>a-b);
 const stockBreakdown=pid=>{
   const p=product(pid);
@@ -518,7 +536,7 @@ home(){
    ['','Sales today',money(total),`${today.length} sales recorded`,'M4 4h16v16H4zM8 9h8M8 13h8M8 17h4','sales'],
    ['','Record a sale','New transaction','Sell stock and update inventory','M3 4h2l2.500 11h10L20 7H6M9 20h.01M17 20h.01','sale'],
    ...(admin()?[['','Receive stock','Add a batch','Record incoming stock','M12 4v11M7 11l5 5 5-5M5 20h14','receive']]:[]),
-   ['','Current inventory',`${db.batches.filter(b=>b.left>0).length} batches on hand`,'Review quantities and received stock','M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01','inventory'],
+   ['','Current inventory',`${db.batches.filter(b=>b.left>0||b.unitLeft>0).length} batches on hand`,'Review quantities and received stock','M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01','inventory'],
    ['a','Staff account',`${db.users.filter(u=>u.active).length} active staff`,'Manage staff access','M12 12a4 4 0 100-8 4 4 0 000 8zM5 21c0-4 3-6 7-6s7 2 7 6','staff'],
    ['','Product prices',`${db.products.length} products`,admin()?'Review and update selling prices':'View selling prices','M4 4h7l9 9-7 7-9-9zM8 8h.01','prices'],
    ['a','Daily sales and profit',money(profit),'Today’s estimated profit','M4 4v16h16M7 15l4-4 3 3 5-6','profit'],
@@ -581,7 +599,7 @@ receive(){
   <p class="muted">${admin()?'Type a product name. If it doesn’t exist, it will be created automatically.':'Choose an existing product. Only an admin can create new ones.'}</p>
   <div class="row" id="newp"><label>Category (new product)<input name="category" list="clist" placeholder="Pick or type"></label><datalist id="clist">${[...new Set(['Fish','Chicken','Meat','Sausages',...db.products.map(p=>p.category)])].map(c=>`<option value="${esc(c)}">`).join('')}</datalist></div>
   <div class="row">${field('Received date','received','date',`value="${day()}"`)}</div>
-  <div class="row">${select('Receive as','unit','<option value="kg">Kilograms</option><option value="box">Boxes</option>','onchange="receiveHints()"')}<label><span id="rq">Quantity (kg)</span><input name="qty" type="number" min="0" step="any"></label><label id="bw">Weight of one box<select name="boxsize" onchange="receiveHints()"><option value="" hidden>Choose box weight</option><option value="10">10 kg</option><option value="15">15 kg</option><option value="other">Other weight</option></select></label><label id="bo">Other box weight (kg)<input name="boxkg" type="number" min="0" step="any"></label></div>
+  <div class="row">${select('Receive as','unit','<option value="kg">Kilograms</option><option value="box">Boxes</option>','onchange="receiveHints()"')}<label><span id="rq">Quantity (kg)</span><input name="qty" type="number" min="0" step="any"></label><label id="bw">Weight of one box<select name="boxsize" onchange="receiveHints()"><option value="" hidden>Choose box weight</option><option value="10">10 kg</option><option value="15">15 kg</option><option value="other">Other weight</option></select></label><label id="bo">Other box weight (kg)<input name="boxkg" type="number" min="0" step="any"></label><label id="ub" style="display:none">How many units are in one box?<input name="unitsPerBox" type="number" min="1" step="1"></label></div>
   <div class="row"><label><span id="costlabel">Total cost (GH₵)</span><input name="cost" type="number" min="0" step="0.01" oninput="receiveHints()"></label>${admin()?field('Selling price / kg (GH₵)','price','number','min="0" step="0.01"'):''}${admin()?`<label id="unitPriceField" style="display:none">Selling price / unit (GH₵)<input name="unitPrice" type="number" min="0" step="0.01"></label>`:''}${admin()?`<label id="boxPriceField" style="display:none">Selling price / box (GH₵)<input name="boxPrice" type="number" min="0" step="0.01"></label>`:''}<label id="boxtotal" style="display:none">Calculated total (GH₵)<input name="boxtotal" type="text" readonly></label></div><p id="costhint" class="muted"></p><button class="btn add">Add batch</button></form>`);
 },
 inventory(){
@@ -602,7 +620,7 @@ prices(){
   const ro=admin()?'':'disabled';
   const unitAllowed=p=>(p.category||'').toLowerCase()==='sausages'||(p.name||'').toLowerCase().includes('gizzard');
   const unitNames=db.products.some(unitAllowed);
-  return titled('Product prices',`<div class="panel"><h2>Product prices</h2><p class="muted">Admins can update selling prices and set each product’s box weight.</p>${table(['SKU','Product','Category',...(admin()?['Cost / kg']:[]),'Selling / kg (GH₵)',...(unitNames?['Selling / unit (GH₵)']:[]),'Selling / box (GH₵)','Box / kg','Available stock','Actions'],db.products.map(p=>`<tr data-id="${p.id}"><td>${p.sku}</td><td>${esc(p.name)}</td><td><input value="${esc(p.category)}" aria-label="Category" ${ro}></td>${admin()?`<td>${lastCost(p.id)}</td>`:''}<td><input type="number" step="0.01" min="0" value="${unitAllowed(p)?'':p.price/100||''}" aria-label="Price per kg" ${unitAllowed(p)?'disabled':ro}></td>${unitNames?`<td>${unitAllowed(p)?`<input type="number" step="0.01" min="0" value="${p.unitPrice/100||''}" aria-label="Price per unit" ${ro}>`:'–'}</td>`:''}<td><input type="number" step="0.01" min="0" value="${p.boxPrice/100||''}" aria-label="Price per box" ${unitAllowed(p)?'disabled':ro}></td><td><input type="number" step="any" min="0" value="${p.box/1000||''}" aria-label="Box weight" ${ro}></td><td>${boxCounts(p.id)}</td><td>${admin()?`<div class="price-actions"><button class="btn small" onclick="savePrice('${p.id}')">Save</button><button class="btn danger small" onclick="deleteProduct('${p.id}')">Delete</button></div>`:'–'}</td></tr>`),'No products yet. Add them from Receive stock.')}</div>`);
+  return titled('Product prices',`<div class="panel"><h2>Product prices</h2><p class="muted">Admins can update selling prices and set each product’s box weight.</p>${table(['SKU','Product','Category',...(admin()?['Cost / kg']:[]),'Selling / kg (GH₵)',...(unitNames?['Selling / unit (GH₵)']:[]),'Selling / box (GH₵)',unitNames?'Box size (kg or units)':'Box / kg','Available stock','Actions'],db.products.map(p=>`<tr data-id="${p.id}"><td>${p.sku}</td><td>${esc(p.name)}</td><td><input value="${esc(p.category)}" aria-label="Category" ${ro}></td>${admin()?`<td>${lastCost(p.id)}</td>`:''}<td><input type="number" step="0.01" min="0" value="${unitAllowed(p)?'':p.price/100||''}" aria-label="Price per kg" ${unitAllowed(p)?'disabled':ro}></td>${unitNames?`<td>${unitAllowed(p)?`<input type="number" step="0.01" min="0" value="${p.unitPrice/100||''}" aria-label="Price per unit" ${ro}>`:'–'}</td>`:''}<td><input type="number" step="0.01" min="0" value="${p.boxPrice/100||''}" aria-label="Price per box" ${ro}></td><td>${unitAllowed(p)?`<input type="number" step="1" min="1" value="${p.unitsPerBox||''}" placeholder="units" aria-label="Units per box" ${ro}>`:`<input type="number" step="any" min="0" value="${p.box/1000||''}" aria-label="Box weight" ${ro}>`}</td><td>${boxCounts(p.id)}</td><td>${admin()?`<div class="price-actions"><button class="btn small" onclick="savePrice('${p.id}')">Save</button><button class="btn danger small" onclick="deleteProduct('${p.id}')">Delete</button></div>`:'–'}</td></tr>`),'No products yet. Add them from Receive stock.')}</div>`);
 },
 profit(){
   const list=daySales(profitDay), v=valid(list), s=sum(v,x=>x.total), c=sum(v,x=>x.cost);
@@ -610,7 +628,7 @@ profit(){
   return titled('Daily sales and profit',`<div class="panel"><h2>Daily sales &amp; profit</h2><p class="muted">Select a day to view its recorded purchases and sales.</p><label>Choose day<input type="date" value="${profitDay}" onchange="profitDay=this.value;render()"></label>
   <div class="stats"><div>Sales<b class="big">${money(s)}</b></div><div>Cost of goods<b class="big" style="color:inherit">${money(c)}</b></div><div>Profit<b class="big">${money(s-c)}</b></div></div>
   <h2>Sales</h2>${table(['Time','Staff','Customer','Products purchased','Sales','Cost','Profit'],v.map(x=>tr([time(x.at),esc(x.cashier),esc(x.customer),x.items.map(i=>`${esc(i.name)} (${esc(i.qtyText)})`).join(', '),money(x.total),money(x.cost),money(x.total-x.cost)])),'No sales recorded for this day.')}
-  <h2>Stock received</h2>${table(['Product','Supplier','Invoice','Quantity','Total cost'],bought.map(b=>tr([esc(product(b.product).name),esc(b.supplier||'–'),esc(b.invoice||'–'),kg(b.qty),money(b.total??Math.round(b.qty*b.cost/1000))])),'No stock received on this day.')}</div>`);
+  <h2>Stock received</h2>${table(['Product','Supplier','Invoice','Quantity','Total cost'],bought.map(b=>tr([esc(product(b.product).name),esc(b.supplier||'–'),esc(b.invoice||'–'),b.unitCount?unitsText(b.unitCount):kg(b.qty),money(b.total??Math.round(b.qty*b.cost/1000))])),'No stock received on this day.')}</div>`);
 },
 log(){
   const entries=db.log.filter(l=>day(l.at)===logDay);
@@ -758,11 +776,8 @@ function typedProduct(){
 }
 function unitChoices(){
   const f=saleForm(), p=typedProduct(), cur=f.unit.value;
-  const unitProduct=p&&(p.category||'').toLowerCase()==='sausages'||p&&(p.name||'').toLowerCase().includes('gizzard');
-  const list=unitProduct
-    ?[['unit','Units'],['kg','Kilograms'],['half','Half kilogram'],['box','Box']]
-    :[['kg','Kilograms'],['half','Half kilogram'],['box','Box']];
-  f.unit.innerHTML=opts(list,cur);
+  const unitProduct=isUnit(p);
+  f.unit.innerHTML=opts(saleUnits(p),cur);
   if(p&&f.dataset.unitProduct!==p.id){
     f.dataset.unitProduct=p.id;
     if(unitProduct)f.unit.value='unit';
@@ -774,17 +789,13 @@ function makeLine(){
   const f=saleForm(), p=typedProduct(), unit=f.unit.value;
   need(p,f.product.value.trim()?'Product not found. Pick it from the suggestions.':'Type the product name.');
   const q=num(f.qty.value,'quantity');
-  if(unit==='unit'){
-    need(p.unitPrice>0,`Set a selling price per unit for ${p.name} first (Product prices).`);
-    const units=Math.floor(q); need(units===q,'Use a whole number of units.');
-    return {product:p.id,name:p.name,units,grams:0,box:0,price:p.unitPrice,unitPrice:p.unitPrice,qtyText:`${units} ${units===1?'unit':'units'}`,amount:units*p.unitPrice};
-  }
+  if(unit==='unit'||(unit==='box'&&isUnit(p)))return unitLine(p,q,unit==='box');
   need(p.price>0,`Set a selling price for ${p.name} first (Product prices).`);
   const box=unit==='box'?(p.box||boxSizes(p.id)[0]||0):0;
   need(unit!=='box'||box,`Set a box weight for ${p.name} first (Product prices).`);
   const grams=Math.round(box?q*box:unit==='half'?q*500:q*1000); need(grams>0,'Quantity is too small.');
   const qtyText=box?`${q} × ${kg(box)} ${q===1?'box':'boxes'}`:unit==='half'?`${q} × 0.5 kg`:`${q} kg`;
-  const amount=box?(p.boxPrice?p.boxPrice*(q):roundedPurchase(q*box*p.price/1000)):roundedPurchase(grams*p.price/1000);
+  const amount=box?(p.boxPrice?roundedPurchase(p.boxPrice*q):roundedPurchase(q*box*p.price/1000)):roundedPurchase(grams*p.price/1000);
   return {product:p.id,name:p.name,grams,box,...(box&&p.boxPrice?{boxPrice:p.boxPrice}:{}),price:p.price,qtyText,amount};
 }
 function updateCartLine(index,field,value){
@@ -794,29 +805,28 @@ function updateCartLine(index,field,value){
   const p=product(line.product);
   if(!p)return;
   const unitAllowed=(p.category||'').toLowerCase()==='sausages'||(p.name||'').toLowerCase().includes('gizzard');
-  const currentUnit=line.units?'unit':line.box?'box':line.qtyText.includes('0.5 kg')?'half':'kg';
+  const currentUnit=line.unitBoxes?'box':line.units?'unit':line.box?'box':line.qtyText.includes('0.5 kg')?'half':'kg';
   const unit=field==='unit'?value:currentUnit;
   const q=Number(field==='quantity'?value:1);
   try{
     need(q>0,'Quantity must be greater than zero.');
-    if(unit==='unit'){
+    if(unit==='unit'||(unit==='box'&&unitAllowed)){
       need(unitAllowed,'Units are only available for sausages and gizzard.');
-      need(p.unitPrice>0,`Set a selling price per unit for ${p.name} first.`);
-      need(Number.isInteger(q),'Use a whole number of units.');
-      const used=sum(cart.filter((item,i)=>i!==index),item=>item.units||0);
-      need(used+q<=availableUnits(p.id),`Only ${availableUnits(p.id)} units of ${p.name} available.`);
-      Object.assign(line,{units:q,grams:0,box:0,price:p.unitPrice,unitPrice:p.unitPrice,qtyText:`${q} ${q===1?'unit':'units'}`,amount:q*p.unitPrice});
+      const next=unitLine(p,q,unit==='box');
+      const used=sum(cart.filter((item,i)=>i!==index&&item.product===p.id),item=>item.units||0);
+      need(used+next.units<=availableUnits(p.id),`Only ${availableUnits(p.id)} units of ${p.name} available.`);
+      Object.assign(line,next);
     }else{
       need(p.price>0,`Set a selling price for ${p.name} first.`);
       const box=unit==='box'?(p.box||boxSizes(p.id)[0]||0):0;
       need(unit!=='box'||box,`Set a box weight for ${p.name} first.`);
       const grams=Math.round(box?q*box:unit==='half'?q*500:q*1000);
       need(grams>0,'Quantity is too small.');
-      const used=sum(cart.filter((item,i)=>i!==index),item=>item.grams||0);
+      const used=sum(cart.filter((item,i)=>i!==index&&item.product===p.id),item=>item.grams||0);
       need(used+grams<=available(p.id,box),`Only ${kg(available(p.id,box))} of ${p.name} available.`);
-      const amount=box?(p.boxPrice?p.boxPrice*q:roundedPurchase(q*box*p.price/1000)):roundedPurchase(grams*p.price/1000);
+      const amount=box?(p.boxPrice?roundedPurchase(p.boxPrice*q):roundedPurchase(q*box*p.price/1000)):roundedPurchase(grams*p.price/1000);
       Object.assign(line,{
-        units:0,grams,box,
+        units:0,unitBoxes:0,unitsPerBox:0,grams,box,
         ...(box&&p.boxPrice?{boxPrice:p.boxPrice}:{}),
         price:p.price,
         qtyText:box?`${q} × ${kg(box)} ${q===1?'box':'boxes'}`:unit==='half'?`${q} × 0.5 kg`:`${q} kg`,
@@ -835,7 +845,7 @@ function updateCartLine(index,field,value){
       const recordButton=$('.pos-summary-actions button.add');
       if(recordButton)recordButton.disabled=!(String(f.paid.value).trim()!==''&&Number.isFinite(paid)&&paid>=total&&total>0);
     }
-  }catch(e){toast(e.message,true)}
+  }catch(e){toast(e.message,true);if(field==='unit')preview()}
 }
 function preview(){
   const f=saleForm(); let line=null, hint='';
@@ -856,12 +866,9 @@ function preview(){
   const cartEl=$('#cart');
   if(cartEl)cartEl.innerHTML=cart.length?`<div class="scroll"><table><tr><th>Added product</th><th>Sale unit</th><th>Quantity</th><th>Amount</th><th></th></tr>${cart.map((item,index)=>{
     const p=product(item.product);
-    const unitAllowed=p&&(p.category||'').toLowerCase()==='sausages'||p&&(p.name||'').toLowerCase().includes('gizzard');
-    const unitOptions=unitAllowed
-      ?[['unit','Units'],['kg','Kilograms'],['half','Half kilogram'],['box','Box']]
-      :[['kg','Kilograms'],['half','Half kilogram'],['box','Box']];
-    const current=item.units?'unit':item.box?'box':item.qtyText.includes('0.5 kg')?'half':'kg';
-    const quantity=item.units||item.box?(item.units||Math.round(item.grams/item.box)):(item.grams/(current==='half'?500:1000));
+    const unitOptions=saleUnits(p);
+    const current=item.unitBoxes?'box':item.units?'unit':item.box?'box':item.qtyText.includes('0.5 kg')?'half':'kg';
+    const quantity=item.unitBoxes||item.units||item.box?(item.unitBoxes||item.units||item.grams/item.box):(item.grams/(current==='half'?500:1000));
     return `<tr><td>${esc(item.name)}</td><td><select class="pos-cart-unit" onchange="updateCartLine(${index},'unit',this.value)">${unitOptions.map(([value,label])=>`<option value="${value}" ${value===current?'selected':''}>${label}</option>`).join('')}</select></td><td><input class="pos-cart-quantity" type="number" min="0.01" step="any" value="${+(quantity.toFixed(3))}" oninput="updateCartLine(${index},'quantity',this.value)"></td><td>${money(item.amount)}</td><td><button type="button" class="btn danger small" onclick="cart.splice(${index},1);preview()">Remove</button></td></tr>`;
   }).join('')}</table></div>`:'';
   const total=sum(cart,i=>i.amount)+(line?.amount||0), paid=Math.round(Number(f.paid.value)*100);
@@ -1040,7 +1047,7 @@ function fillReceipt(id){
   const sh=db.shop, line=(a,b)=>`<div class="l"><span>${a}</span><span>${b}</span></div>`;
   receipt.innerHTML=`<h3>${esc(sh.name)}</h3><div class="c">${esc(sh.address)}${sh.phone?'<br>Tel: '+esc(sh.phone):''}</div><hr>
   ${line('Receipt',s.no)}${line('Date',new Date(s.at).toLocaleDateString('en-GB')+' '+time(s.at))}${line('Cashier',esc(s.cashier))}${line('Customer',esc(s.customer))}<hr>
-  ${s.items.map(i=>`<div>${esc(i.name)}</div>${line(`${i.qtyText}${i.qtyText.includes('box')?` (${kg(i.grams)})`:''} @ ${money(i.price)}${i.units?' / unit':' / kg'}`,money(i.amount))}`).join('')}<hr>
+  ${s.items.map(i=>`<div>${esc(i.name)}</div>${line(`${i.qtyText}${i.box?` (${kg(i.grams)})`:''} @ ${i.unitBoxes?`${money(i.boxPrice)} / box`:`${money(i.price)}${i.units?' / unit':' / kg'}`}`,money(i.amount))}`).join('')}<hr>
   <b>${line('TOTAL',money(s.total))}</b>${line('Paid ('+s.payment+')',money(s.paid))}${line('Change',money(s.paid-s.total))}<hr><div class="c">${esc(sh.footer)}</div>`;
 }
 function closeReceipt(){$('#overlay').style.display='none'}
@@ -1125,8 +1132,6 @@ function setReceiveMode(mode){
   if(f){
     f.product.value='';
     f.invoice.value='';
-    f.invoice.readOnly=false;
-    f.invoice.dataset.for='';
     delete f.dataset.receiveProduct;
     f.category.value='';
   }
@@ -1135,39 +1140,21 @@ function setReceiveMode(mode){
 function receiveHints(){
   const f=$('[data-form=receive]'), q=f.product.value.trim().toLowerCase(), brand=String(f.brand?.value||'').trim().toLowerCase();
   const p=db.products.find(x=>x.name.toLowerCase()===q&&String(x.brand||'').toLowerCase()===(brand||String(x.brand||'').toLowerCase()));
-  if(f.invoice){
-    f.invoice.readOnly=receiveMode==='existing';
-    const generateButton=f.invoice.closest('.invoice-box')?.querySelector('button');
-    if(generateButton)generateButton.style.display=receiveMode==='existing'?'none':'';
-  }
-  if(receiveMode==='existing'&&p&&f.invoice.dataset.for!==p.id){
-    const existingBatch=db.batches
-      .filter(batch=>batch.product===p.id&&batch.invoice)
-      .sort((a,b)=>String(b.received||'').localeCompare(String(a.received||''))||String(b.id||'').localeCompare(String(a.id||'')));
-    f.invoice.value=existingBatch[0]?.invoice||'';
-    f.invoice.dataset.for=p.id;
-  }else if(receiveMode==='existing'&&!p){
-    f.invoice.value='';
-    f.invoice.dataset.for='';
-  }
   const typedName=(f.product.value||'').trim().toLowerCase();
   const typedCategory=(f.category?.value||'').trim().toLowerCase();
   const unitAllowed=(p&&(p.category||'').toLowerCase()==='sausages')||(p&&(p.name||'').toLowerCase().includes('gizzard'))||
     typedName==='sausages'||typedName.includes('gizzard')||typedCategory==='sausages';
   if($('#unitPriceField'))$('#unitPriceField').style.display=unitAllowed?'':'none';
-  if($('#boxPriceField'))$('#boxPriceField').style.display=unitAllowed?'none':'';
+  if($('#boxPriceField'))$('#boxPriceField').style.display='';
   if(f.price){
     f.price.disabled=unitAllowed;
+    f.price.closest('label').style.display=unitAllowed?'none':'';
     if(unitAllowed)f.price.value='';
   }
-  const unitOption=f.unit.querySelector('option[value="unit"]');
-  if(unitAllowed&&!unitOption){
-    f.unit.insertAdjacentHTML('beforeend','<option value="unit">Units</option>');
-  }else if(!unitAllowed&&unitOption){
-    if(f.unit.value==='unit')f.unit.value='kg';
-    unitOption.remove();
+  const kind=unitAllowed?'unit':'kg';
+  if(!f.unit.querySelector(`option[value="${kind}"]`)){
+    f.unit.innerHTML=opts([unitAllowed?['unit','Units']:['kg','Kilograms'],['box','Boxes']],f.unit.value);
   }
-  const box=f.unit.value==='box';
   $('#newp').style.display=receiveMode==='new'&&admin()?'' : 'none';
   /* show the current selling price of a known product */
   if(f.price&&f.price.dataset.for!==(p?.id||'')){
@@ -1191,36 +1178,37 @@ function receiveHints(){
     const existingBatch=db.batches
       .filter(batch=>batch.product===p.id&&batch.invoice)
       .sort((a,b)=>String(b.received||'').localeCompare(String(a.received||''))||String(b.id||'').localeCompare(String(a.id||'')))[0];
-    if(existingBatch?.unitCount||existingBatch?.unitLeft){
-      f.unit.value='unit';
-    }else if(existingBatch?.box){
-      f.unit.value='box';
-    }else{
-      f.unit.value='kg';
-    }
+    f.unit.value=(unitAllowed?existingBatch?.unitsPerBox:existingBatch?.box)?'box':kind;
   }else if(!p){
     delete f.dataset.receiveProduct;
+  }
+  if(p&&f.unitsPerBox.dataset.for!==p.id){
+    f.unitsPerBox.value=p.unitsPerBox||'';
+    f.unitsPerBox.dataset.for=p.id;
   }
   /* suggest the usual box weight when a known product is picked */
   if(p&&f.boxsize.dataset.for!==p.id){
     f.boxsize.dataset.for=p.id; const w=p.box?String(p.box/1000):'';
     f.boxsize.value=['','10','15'].includes(w)?w:'other'; f.boxkg.value=w;
   }
-  $('#bw').style.display=box?'':'none';
-  $('#bo').style.display=box&&f.boxsize.value==='other'?'':'none';
-  const units=f.unit.value==='unit';
-  $('#bw').style.display=box?'':'none';
-  $('#bo').style.display=box&&f.boxsize.value==='other'?'':'none';
+  const box=f.unit.value==='box', units=f.unit.value==='unit', unitBox=box&&unitAllowed;
+  $('#ub').style.display=unitBox?'':'none';
+  $('#bw').style.display=box&&!unitBox?'':'none';
+  $('#bo').style.display=box&&!unitBox&&f.boxsize.value==='other'?'':'none';
   $('#rq').textContent=box?'Number of boxes':units?'Number of units':'Quantity (kg)';
   $('#costlabel').textContent=box?'Cost per box (GH₵)':units?'Total cost of units (GH₵)':'Total cost of this delivery (GH₵)';
   const quantity=Number(f.qty.value), boxWeight=Number(f.boxsize.value==='other'?f.boxkg.value:f.boxsize.value), weight=quantity*(box?boxWeight:1), cost=Number(f.cost.value);
   $('#boxtotal').style.display=box?'':'none';
-  if(box&&quantity>0&&cost>0){
+  const perBox=Number(f.unitsPerBox.value);
+  if(unitBox&&quantity>0&&cost>0){
+    f.boxtotal.value=(quantity*cost).toFixed(2);
+    $('#costhint').textContent=perBox>0?`${unitsText(quantity*perBox)} in total · cost works out to ${money(cost/perBox*100)} per unit`:'';
+  }else if(box&&quantity>0&&cost>0){
     f.boxtotal.value=(quantity*cost).toFixed(2);
     $('#costhint').textContent=boxWeight>0&&weight>0?`${+weight.toFixed(3)} kg in total · cost works out to ${money(quantity*cost/weight*100)} per kg`:'';
   }else{
     f.boxtotal.value='';
-    if(f.unit.value==='unit'&&quantity>0&&cost>0)$('#costhint').textContent=`Total cost for ${quantity} ${quantity===1?'unit':'units'} · cost works out to ${money(cost/quantity)} per unit`;
+    if(f.unit.value==='unit'&&quantity>0&&cost>0)$('#costhint').textContent=`Total cost for ${quantity} ${quantity===1?'unit':'units'} · cost works out to ${money(cost/quantity*100)} per unit`;
     else if(weight>0&&cost>0)$('#costhint').textContent=`${+weight.toFixed(3)} kg in total · cost works out to ${money(cost/weight*100)} per kg`;
     else $('#costhint').textContent='';
   }
@@ -1241,7 +1229,8 @@ async function receive(f){
     cost:f.cost.value,
     price:f.price?.value,
     unitPrice:f.unitPrice?.value,
-    boxPrice:f.boxPrice?.value
+    boxPrice:f.boxPrice?.value,
+    unitsPerBox:f.unitsPerBox.value
   })});
   render(); toast('Batch added to inventory.');
 }
@@ -1253,15 +1242,17 @@ function savePrice(id){
   const unitPrice=inputs.find(i=>i.getAttribute('aria-label')==='Price per unit')?.value||'';
   const boxPrice=inputs.find(i=>i.getAttribute('aria-label')==='Price per box')?.value||'';
   const box=inputs.find(i=>i.getAttribute('aria-label')==='Box weight')?.value||'';
-  act(async()=>{await api(`/api/products/${encodeURIComponent(id)}`,{method:'PUT',body:JSON.stringify({category:cat,price,unitPrice,boxPrice,box})});toast('Saved.')});
+  const unitsPerBox=inputs.find(i=>i.getAttribute('aria-label')==='Units per box')?.value||'';
+  act(async()=>{await api(`/api/products/${encodeURIComponent(id)}`,{method:'PUT',body:JSON.stringify({category:cat,price,unitPrice,boxPrice,box,unitsPerBox})});toast('Saved.')});
 }
 function deleteProduct(id){
   const p=product(id);
   if(!p)return;
-  if(!confirm(`Delete ${p.name}? This also removes any stock and held carts for this product.`))return;
+  if(!confirm(`Delete ${p.name}? This removes the product, its stock and any held carts containing it. Past sales and receipts are kept.`))return;
   act(async()=>{
     await api(`/api/products/${encodeURIComponent(id)}`,{method:'DELETE'});
-    toast(`${p.name} deleted.`);
+    cart=cart.filter(line=>line.product!==id);
+    toast(`${p.name} deleted. Its past sales were kept.`);
   });
 }
 
