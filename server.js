@@ -54,6 +54,7 @@ async function readUsers() {
 function publicState(state) {
   return {
     ...state,
+    serverTime: Date.now(),
     heldCarts: Array.isArray(state.heldCarts) ? state.heldCarts : [],
     users: state.users.map(({ salt, hash, ...user }) => user)
   };
@@ -69,9 +70,9 @@ function uid() {
   return `${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
 }
 
+// Ghana time is the same as UTC, so the day does not depend on where the server runs.
 function day(date = new Date()) {
-  const d = new Date(date);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return new Date(date).toISOString().slice(0, 10);
 }
 
 function money(value) {

@@ -284,8 +284,13 @@ const money=p=>'GH₵'+(p/100).toLocaleString('en-GH',{minimumFractionDigits:2,m
 const kg=g=>+(g/1000).toFixed(3)+' kg';
 const roundedPurchase=cents=>Math.ceil(cents/100)*100;
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
-const day=(d=new Date())=>{d=new Date(d);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
-const time=t=>new Date(t).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+/* Days and times always follow Ghana time (the same as UTC) and the server's clock,
+   so a computer with a wrong clock or time zone still files sales under the right day. */
+let clockOffset=0;
+const now=()=>Date.now()+clockOffset;
+const day=(d=now())=>new Date(d).toISOString().slice(0,10);
+const GHANA={timeZone:'Africa/Accra'};
+const time=t=>new Date(t).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',...GHANA});
 const blank=()=>({users:[],products:[],batches:[],sales:[],heldCarts:[],log:[],suppliers:['Warehouse'],nextReceipt:1,shop:{name:'ALIZAY COLD STORE',address:'',phone:'',footer:'Thank you for your business!'}});
 let db=blank(), me=null, setupNeeded=true, setupCodeNeeded=false, page='home', cart=[], profitDay=day(), logDay=day(), lastSale=sessionStorage.getItem('alizay-last'), heldCartsVisible=false, heldCartQuery='', receiveMode='existing';
 
@@ -296,7 +301,10 @@ async function api(path,options={}){
   if(!response.ok)throw Error(data.error||'The server could not complete the request.');
   return data;
 }
-async function load(){db=await api('/api/state')}
+async function load(){
+  db=await api('/api/state');
+  if(db.serverTime)clockOffset=db.serverTime-Date.now();
+}
 const user=()=>db.users.find(u=>u.id===me);
 const admin=()=>user()?.role==='ADMIN';
 const log=(d,type,details)=>d.log.unshift({at:Date.now(),staff:d.users.find(u=>u.id===me)?.name||'System',type,details});
@@ -474,8 +482,8 @@ const daySales=d=>db.sales.filter(s=>day(s.at)===d);
 const sum=(a,f)=>a.reduce((s,x)=>s+f(x),0);
 const valid=a=>a.filter(s=>!s.voided);
 const shiftDay=(date,days)=>{
-  const d=new Date(`${date}T12:00:00`);
-  d.setDate(d.getDate()+days);
+  const d=new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate()+days);
   return day(d);
 };
 
@@ -495,6 +503,7 @@ function go(p){
   page=p;
   if(p==='receive'&&!admin())return;
   if(p==='log')logDay=day();
+  if(p==='profit')profitDay=day();
   if(p==='receive')receiveMode='existing';
   render();
 }
@@ -634,13 +643,13 @@ log(){
   const entries=db.log.filter(l=>day(l.at)===logDay);
   const isToday=logDay===day();
   return titled('Activity log',`<div class="panel"><h2>Activity log</h2>
-    <p class="muted">${isToday?'Today':new Date(`${logDay}T12:00:00`).toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}</p>
+    <p class="muted">${isToday?'Today':new Date(`${logDay}T12:00:00Z`).toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric',...GHANA})}</p>
     <div class="log-actions">
       <button type="button" class="btn alt" onclick="logDay=shiftDay(logDay,-1);render()">← Previous day</button>
       <label>Choose day<input type="date" value="${logDay}" max="${day()}" onchange="logDay=this.value||day();render()"></label>
       <button type="button" class="btn" onclick="logDay=shiftDay(logDay,1);render()" ${isToday?'disabled':''}>Next day →</button>
     </div>
-    ${table(['When','Staff','Type','Details'],entries.map(l=>tr([new Date(l.at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}),esc(l.staff),l.type,esc(l.details)])),`No activity recorded for ${isToday?'today':logDay}.`)}</div>`);
+    ${table(['When','Staff','Type','Details'],entries.map(l=>tr([time(l.at),esc(l.staff),l.type,esc(l.details)])),`No activity recorded for ${isToday?'today':logDay}.`)}</div>`);
 },
 settings(){
   const s=db.shop;
@@ -986,7 +995,7 @@ function renderHeldCarts(){
     </div>
     <input class="held-carts-search" type="search" value="${esc(heldCartQuery)}" placeholder="Search held carts..." oninput="heldCartQuery=this.value;renderHeldCarts()">
     ${matches.length?matches.map((held,index)=>{
-      const time=new Date(held.at).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+      const time=new Date(held.at).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',...GHANA});
       const total=sum(held.lines||[],line=>line.amount||0);
       const cartName=`Cart ${helds.length-index}`;
       return `<div class="held-cart-row">
@@ -1046,7 +1055,7 @@ function fillReceipt(id){
   if(!receipt){toast('The receipt area is unavailable.',true);return;}
   const sh=db.shop, line=(a,b)=>`<div class="l"><span>${a}</span><span>${b}</span></div>`;
   receipt.innerHTML=`<h3>${esc(sh.name)}</h3><div class="c">${esc(sh.address)}${sh.phone?'<br>Tel: '+esc(sh.phone):''}</div><hr>
-  ${line('Receipt',s.no)}${line('Date',new Date(s.at).toLocaleDateString('en-GB')+' '+time(s.at))}${line('Cashier',esc(s.cashier))}${line('Customer',esc(s.customer))}<hr>
+  ${line('Receipt',s.no)}${line('Date',new Date(s.at).toLocaleDateString('en-GB',GHANA)+' '+time(s.at))}${line('Cashier',esc(s.cashier))}${line('Customer',esc(s.customer))}<hr>
   ${s.items.map(i=>`<div>${esc(i.name)}</div>${line(`${i.qtyText}${i.box?` (${kg(i.grams)})`:''} @ ${i.unitBoxes?`${money(i.boxPrice)} / box`:`${money(i.price)}${i.units?' / unit':' / kg'}`}`,money(i.amount))}`).join('')}<hr>
   <b>${line('TOTAL',money(s.total))}</b>${line('Paid ('+s.payment+')',money(s.paid))}${line('Change',money(s.paid-s.total))}<hr><div class="c">${esc(sh.footer)}</div>`;
 }
