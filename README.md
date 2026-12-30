@@ -25,8 +25,19 @@ On the first PostgreSQL startup, the app creates its tables and migrates existin
 Set these environment variables before starting:
 
 - `PORT`: listening port (default `3000`)
-- `DATABASE_PATH`: location of the SQLite database file
+- `DATABASE_URL`: PostgreSQL connection URL
 - `SESSION_SECRET`: a long random secret; keep it stable across restarts
 - `NODE_ENV=production`: enables the Secure session cookie
 
-The server stores all records in SQLite and serves the website. Deploy it to a Node hosting service with persistent disk storage. Do not deploy to a host that deletes files on restart unless you mount persistent storage at `DATABASE_PATH`.
+The server stores all records in PostgreSQL and serves the website.
+
+### Railway
+
+1. Create a Railway project.
+2. Add a PostgreSQL database to the project.
+3. Deploy this GitHub repository to the same project.
+4. In the web-service variables, set:
+   - `DATABASE_URL=${{Postgres.DATABASE_URL}}`
+   - `SESSION_SECRET` to a long random secret
+   - `NODE_ENV=production`
+5. Deploy the web service.
