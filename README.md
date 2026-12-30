@@ -35,3 +35,15 @@ Set these environment variables:
 Never commit these values. Use a separate database for preview deployments so tests cannot change real shop records.
 
 Do not run `npm run migrate-postgres` as part of a deployment. The app does not use the tables it fills.
+
+### Railway
+
+1. Create a Railway project.
+2. Add a PostgreSQL database to the project.
+3. Deploy this GitHub repository to the same project.
+4. In the web-service variables, set:
+   - `DATABASE_URL=${{Postgres.DATABASE_URL}}`
+   - `SESSION_SECRET` to a long random secret
+   - `SETUP_CODE` to a long random code, needed to create the first admin account
+   - `NODE_ENV=production`
+5. Deploy the web service.

@@ -20,6 +20,7 @@ const blank = () => ({
   products: [],
   batches: [],
   sales: [],
+  heldCarts: [],
   log: [],
   suppliers: ['Warehouse'],
   nextReceipt: 1,
@@ -53,6 +54,7 @@ async function readUsers() {
 function publicState(state) {
   return {
     ...state,
+    heldCarts: Array.isArray(state.heldCarts) ? state.heldCarts : [],
     users: state.users.map(({ salt, hash, ...user }) => user)
   };
 }
@@ -135,7 +137,8 @@ async function setSession(res, userId) {
     'INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3) ON CONFLICT (token) DO NOTHING',
     [token, userId, Date.now() + SESSION_TTL_MS]
   );
-  res.setHeader('Set-Cookie', `alizay_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${IS_PRODUCTION ? '; Secure' : ''}`);
+  // Keep this as a browser-session cookie: refresh keeps it, closing the browser/app removes it.
+  res.setHeader('Set-Cookie', `alizay_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/${IS_PRODUCTION ? '; Secure' : ''}`);
 }
 
 async function clearSession(req, res) {
@@ -213,18 +216,13 @@ function productById(state, id) {
   return product;
 }
 
-function daysLeft(expiry) {
-  return Math.round((Date.parse(expiry) - Date.parse(day())) / 86400000);
-}
-
 function liveBatches(state, productId, box = 0) {
   const product = state.products.find(candidate => candidate.id === productId);
   return state.batches
     .filter(batch => batch.product === productId
       && batch.left > 0
-      && daysLeft(batch.expiry) >= 0
       && (!box || (batch.box || product?.box || 0) === box))
-    .sort((a, b) => a.expiry.localeCompare(b.expiry) || a.received.localeCompare(b.received));
+    .sort((a, b) => a.received.localeCompare(b.received));
 }
 
 function available(state, productId, box = 0) {
@@ -233,7 +231,7 @@ function available(state, productId, box = 0) {
 
 function availableUnits(state, productId) {
   return state.batches
-    .filter(batch => batch.product === productId && batch.unitLeft > 0 && daysLeft(batch.expiry) >= 0)
+    .filter(batch => batch.product === productId && batch.unitLeft > 0)
     .reduce((total, batch) => total + batch.unitLeft, 0);
 }
 
@@ -397,8 +395,7 @@ app.put('/api/products/:id', async (req, res) => {
     const product = productById(state, req.params.id);
     product.category = category;
     const unitAllowed=category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
-    if(unitAllowed) product.price = null;
-    else product.price = price;
+    if(!unitAllowed || price) product.price = price;
     product.unitPrice = unitAllowed ? unitPrice : 0;
     product.boxPrice = unitAllowed ? 0 : boxPrice;
     product.box = box;
@@ -407,22 +404,52 @@ app.put('/api/products/:id', async (req, res) => {
   });
 });
 
+app.delete('/api/products/:id', async (req, res) => {
+  const actor = await requireAdmin(req, res);
+  if (!actor) return;
+  await transaction(req, res, state => {
+    const product = productById(state, req.params.id);
+    const usedInSales = state.sales.some(sale => sale.items.some(item => item.product === product.id));
+    if (usedInSales) {
+      throw new Error(`Cannot delete ${product.name} because it appears in recorded sales. Void or remove those sales before deleting the product.`);
+    }
+    state.heldCarts = Array.isArray(state.heldCarts)
+      ? state.heldCarts.filter(held => !held.lines?.some(line => line.product === product.id))
+      : [];
+    state.batches = state.batches.filter(batch => batch.product !== product.id);
+    state.products = state.products.filter(candidate => candidate.id !== product.id);
+    addLog(state, actor, 'PRODUCT_DELETED', product.name);
+    return { ok: true };
+  });
+});
+
 app.post('/api/batches', async (req, res) => {
-  const actor = await requireUser(req, res);
+  const actor = await requireAdmin(req, res);
   if (!actor) return;
   const name = validateText(req.body.product, 'Product');
-  const invoice = validateText(req.body.invoice, 'Invoice number', 100);
+  const receiveMode = req.body.mode === 'new' ? 'new' : 'existing';
   const brand = String(req.body.brand || '').trim().slice(0, 100);
+  const category = String(req.body.category || '').trim();
+  const sameProduct = candidate =>
+    candidate.name.toLowerCase() === name.toLowerCase() &&
+    String(candidate.brand || '').toLowerCase() === brand.toLowerCase() &&
+    (!category || candidate.category.toLowerCase() === category.toLowerCase());
+  const existingProduct = (await readState()).products.find(sameProduct);
+  if (receiveMode === 'existing' && !existingProduct) {
+    return error(res, 400, 'Choose an existing product. It was not found.');
+  }
+  if (receiveMode === 'new') {
+    if (actor.role !== 'ADMIN') return error(res, 403, 'Only an admin can create new stock.');
+    if (existingProduct) return error(res, 400, 'This product already exists. Use Add to existing stock.');
+  }
+  const invoice = validateText(req.body.invoice, 'Invoice number', 100);
   const unitPrice = req.body.unitPrice ? Math.round(positiveNumber(req.body.unitPrice, 'unit price') * 100) : 0;
   const boxPrice = req.body.boxPrice ? Math.round(positiveNumber(req.body.boxPrice, 'box price') * 100) : 0;
   const received = String(req.body.received || '');
-  const expiry = String(req.body.expiry || '');
-  if (!received || !expiry || expiry < day() || expiry < received) return error(res, 400, 'The expiry date has already passed or is before the received date.');
+  if (!received) return error(res, 400, 'Select the received date.');
   const unit = ['box','unit'].includes(req.body.unit) ? req.body.unit : 'kg';
   if(unit === 'unit'){
-    const existingProduct=(await readState()).products.find(candidate=>candidate.name.toLowerCase()===name.toLowerCase());
-    const category=existingProduct?.category||req.body.category||'';
-    const unitProduct=String(category).toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard');
+    const unitProduct=String(existingProduct?.category||category).toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard');
     if(!unitProduct){
       throw new Error('Units are only available for sausages and gizzard.');
     }
@@ -436,10 +463,17 @@ app.post('/api/batches', async (req, res) => {
   const grams = unit === 'unit' ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
   if (unit !== 'unit' && !grams) return error(res, 400, 'Quantity is too small.');
   await transaction(req, res, state => {
-    if (state.batches.some(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase())) {
+    if (receiveMode === 'new' && state.batches.some(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase())) {
       throw new Error('That invoice number has already been used.');
     }
-    let product = state.products.find(candidate => candidate.name.toLowerCase() === name.toLowerCase());
+    let product = state.products.find(sameProduct);
+    if (receiveMode === 'existing') {
+      const invoiceBatch = state.batches.find(batch =>
+        batch.product === product?.id &&
+        String(batch.invoice || '').toLowerCase() === invoice.toLowerCase()
+      );
+      if (!invoiceBatch) throw new Error(`The invoice number ${invoice} does not belong to ${name}.`);
+    }
     if (!product) {
       if (actor.role !== 'ADMIN') throw new Error('Only an admin can create a new product.');
       const unitAllowedCategory=validateText(req.body.category || 'General', 'Category', 50);
@@ -449,7 +483,7 @@ app.post('/api/batches', async (req, res) => {
         name,
         category: unitAllowedCategory,
         brand,
-        price: (unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? null : (req.body.price ? Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100) : 0),
+        price: req.body.price ? Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100) : 0,
         unitPrice: ((unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? unitPrice : 0),
         boxPrice: ((unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? 0 : boxPrice),
         box: 0
@@ -458,15 +492,17 @@ app.post('/api/batches', async (req, res) => {
     } else {
       if (brand) product.brand = brand;
       const unitAllowed=product.category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
-      if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
-      if(!unitAllowed) product.unitPrice = 0;
-      if(!unitAllowed&&boxPrice) product.boxPrice = boxPrice;
-      if(unitAllowed) product.boxPrice = 0;
-      if (actor.role === 'ADMIN') {
-        if(!unitAllowed && req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
+      if(receiveMode !== 'existing'){
+        if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
+        if(!unitAllowed) product.unitPrice = 0;
+        if(!unitAllowed&&boxPrice) product.boxPrice = boxPrice;
+        if(unitAllowed) product.boxPrice = 0;
+        if (actor.role === 'ADMIN') {
+          if(req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
+        }
       }
     }
-    if (box) {
+    if (box && receiveMode !== 'existing') {
       state.batches.forEach(batch => {
         if (batch.product === product.id && !batch.box && product.box) batch.box = product.box;
       });
@@ -474,6 +510,35 @@ app.post('/api/batches', async (req, res) => {
     }
     const supplier = 'Warehouse';
     if (supplier && !state.suppliers.includes(supplier)) state.suppliers.push(supplier);
+    if (receiveMode === 'existing') {
+      const existingBatch = state.batches.find(batch =>
+        batch.product === product.id &&
+        String(batch.invoice || '').toLowerCase() === invoice.toLowerCase()
+      );
+      if (!existingBatch) throw new Error(`The invoice number ${invoice} does not belong to ${name}.`);
+
+      existingBatch.received = received;
+      existingBatch.supplier = supplier;
+      existingBatch.total = (existingBatch.total || 0) + cost;
+      if (unit === 'unit') {
+        existingBatch.unitCount = (existingBatch.unitCount || 0) + unitCount;
+        existingBatch.unitLeft = (existingBatch.unitLeft || 0) + unitCount;
+        existingBatch.qty = existingBatch.qty || 0;
+        existingBatch.left = existingBatch.left || 0;
+        existingBatch.cost = existingBatch.unitCount ? existingBatch.total / existingBatch.unitCount : cost / unitCount;
+      } else {
+        existingBatch.qty = (existingBatch.qty || 0) + grams;
+        existingBatch.left = (existingBatch.left || 0) + grams;
+        existingBatch.cost = existingBatch.qty ? existingBatch.total * 1000 / existingBatch.qty : cost * 1000 / grams;
+      }
+      if (box) existingBatch.box = existingBatch.box || box;
+      addLog(state, actor, 'STOCK_RECEIVED', box
+        ? `${quantity} × ${kg(box)} boxes added to ${product.name}`
+        : unit === 'unit'
+          ? `${units(unitCount)} added to ${product.name}`
+          : `${kg(grams)} added to ${product.name}`);
+      return { ok: true };
+    }
     const batch = {
       id: uid(),
       code: `B${String(nextNo(state.batches.map(candidate => candidate.code))).padStart(4, '0')}`,
@@ -481,7 +546,6 @@ app.post('/api/batches', async (req, res) => {
       supplier,
       invoice,
       received,
-      expiry,
       qty: grams,
       left: grams,
       cost: grams ? cost * 1000 / grams : cost / unitCount,
@@ -491,6 +555,52 @@ app.post('/api/batches', async (req, res) => {
     };
     state.batches.push(batch);
     addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${unitCount ? units(unitCount) : kg(grams)} of ${product.name}`);
+    return { ok: true };
+  });
+});
+
+app.post('/api/held-carts', async (req, res) => {
+  const actor = await requireUser(req, res);
+  if (!actor) return;
+  const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+  if (!lines.length) return error(res, 400, 'Add at least one product.');
+  await transaction(req, res, state => {
+    if (!Array.isArray(state.heldCarts)) state.heldCarts = [];
+    const held = {
+      id: uid(),
+      at: Date.now(),
+      staff: actor.name,
+      customer: String(req.body.customer || '').trim(),
+      payment: ['Cash', 'Mobile Money'].includes(req.body.payment) ? req.body.payment : 'Cash',
+      paid: req.body.paid === '' || req.body.paid == null ? '' : String(req.body.paid),
+      lines: lines.map(line => ({
+        product: String(line.product || ''),
+        name: String(line.name || ''),
+        units: Number(line.units) || 0,
+        grams: Number(line.grams) || 0,
+        box: Number(line.box) || 0,
+        price: Number(line.price) || 0,
+        unitPrice: Number(line.unitPrice) || 0,
+        boxPrice: Number(line.boxPrice) || 0,
+        qtyText: String(line.qtyText || ''),
+        amount: Number(line.amount) || 0
+      }))
+    };
+    state.heldCarts.unshift(held);
+    addLog(state, actor, 'CART_HELD', `${held.customer || 'Walk-in customer'}: ${held.lines.length} item${held.lines.length === 1 ? '' : 's'} held`);
+    return { heldCart: held };
+  });
+});
+
+app.delete('/api/held-carts/:id', async (req, res) => {
+  const actor = await requireUser(req, res);
+  if (!actor) return;
+  await transaction(req, res, state => {
+    if (!Array.isArray(state.heldCarts)) state.heldCarts = [];
+    const index = state.heldCarts.findIndex(held => held.id === req.params.id);
+    if (index < 0) throw new Error('Held cart not found.');
+    const held = state.heldCarts.splice(index, 1)[0];
+    addLog(state, actor, 'HELD_CART_REMOVED', `${held.customer || 'Walk-in customer'}: held cart removed`);
     return { ok: true };
   });
 });
@@ -521,7 +631,7 @@ app.post('/api/sales', async (req, res) => {
         total += lineAmount;
         let remaining = units;
         line.from = [];
-        for (const batch of state.batches.filter(batch => batch.product === product.id && batch.unitLeft > 0 && daysLeft(batch.expiry) >= 0).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.received.localeCompare(b.received))) {
+        for (const batch of state.batches.filter(batch => batch.product === product.id && batch.unitLeft > 0).sort((a, b) => a.received.localeCompare(b.received))) {
           if (!remaining) break;
           const take = Math.min(remaining, batch.unitLeft);
           batch.unitLeft -= take;
@@ -569,7 +679,10 @@ app.post('/api/sales', async (req, res) => {
     }
     const payment = ['Cash', 'Mobile Money'].includes(req.body.payment) ? req.body.payment : 'Cash';
     const paidInput = req.body.paid === '' || req.body.paid == null ? NaN : Number(req.body.paid);
-    const paid = !Number.isFinite(paidInput) ? total : Math.round(paidInput * 100);
+    if (!Number.isFinite(paidInput) || paidInput <= 0) {
+      throw new Error(`Enter the amount tendered for the total of ${money(total)}.`);
+    }
+    const paid = Math.round(paidInput * 100);
     if (paid < total) throw new Error(`Amount given is less than the total of ${money(total)}.`);
     const sale = {
       id: uid(),
@@ -614,7 +727,7 @@ app.post('/api/batches/:id/write-off', async (req, res) => {
     const batch = state.batches.find(candidate => candidate.id === req.params.id);
     if (!batch) throw new Error('Batch not found.');
     const product = productById(state, batch.product);
-    addLog(state, actor, 'STOCK_REMOVED', `${batch.code}: ${batch.unitCount ? units(batch.unitLeft || 0) : kg(batch.left)} of ${product.name} expired`);
+    addLog(state, actor, 'STOCK_REMOVED', `${batch.code}: ${batch.unitCount ? units(batch.unitLeft || 0) : kg(batch.left)} of ${product.name} removed`);
     batch.left = 0;
     batch.unitLeft = 0;
     return { ok: true };
@@ -658,8 +771,6 @@ app.post('/api/test-data', async (req, res) => {
       const unitAllowed=category === 'Sausages' || name.toLowerCase().includes('gizzard');
       const product = { id: uid(), sku: `ALZ-${String(nextNo(state.products.map(candidate => candidate.sku))).padStart(3, '0')}`, name, category, price: unitAllowed ? null : price * 100, box: boxKg * 1000, sample: true };
       if (unitAllowed) product.unitPrice = 500;
-      const expiry = new Date();
-      expiry.setDate(expiry.getDate() + life);
       const grams = boxes * boxKg * 1000;
       const code = `B${String(nextNo(state.batches.map(candidate => candidate.code))).padStart(4, '0')}`;
       state.products.push(product);
@@ -670,7 +781,6 @@ app.post('/api/test-data', async (req, res) => {
         supplier: 'Warehouse',
         invoice: `TEST-${code}`,
         received: day(),
-        expiry: day(expiry),
         qty: grams,
         left: grams,
         cost: cost * 100,
@@ -697,11 +807,16 @@ app.delete('/api/test-data', async (req, res) => {
         if (testIds.has(item.product)) continue;
         for (const allocation of item.from) {
           const batch = state.batches.find(candidate => candidate.id === allocation.batch);
-          if (batch) batch.left += allocation.grams;
+          if (!batch) continue;
+          if (allocation.units) batch.unitLeft = (batch.unitLeft || 0) + allocation.units;
+          if (allocation.grams) batch.left += allocation.grams;
         }
       }
     }
     state.sales = state.sales.filter(sale => !removedSales.includes(sale));
+    if (Array.isArray(state.heldCarts)) {
+      state.heldCarts = state.heldCarts.filter(held => !held.lines?.some(line => testIds.has(line.product)));
+    }
     state.batches = state.batches.filter(batch => !testIds.has(batch.product));
     state.products = state.products.filter(product => !testIds.has(product.id));
     if (!state.suppliers.includes('Warehouse')) state.suppliers.unshift('Warehouse');
