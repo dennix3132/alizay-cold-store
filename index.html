@@ -1125,8 +1125,6 @@ function setReceiveMode(mode){
   if(f){
     f.product.value='';
     f.invoice.value='';
-    f.invoice.readOnly=false;
-    f.invoice.dataset.for='';
     delete f.dataset.receiveProduct;
     f.category.value='';
   }
@@ -1135,21 +1133,6 @@ function setReceiveMode(mode){
 function receiveHints(){
   const f=$('[data-form=receive]'), q=f.product.value.trim().toLowerCase(), brand=String(f.brand?.value||'').trim().toLowerCase();
   const p=db.products.find(x=>x.name.toLowerCase()===q&&String(x.brand||'').toLowerCase()===(brand||String(x.brand||'').toLowerCase()));
-  if(f.invoice){
-    f.invoice.readOnly=receiveMode==='existing';
-    const generateButton=f.invoice.closest('.invoice-box')?.querySelector('button');
-    if(generateButton)generateButton.style.display=receiveMode==='existing'?'none':'';
-  }
-  if(receiveMode==='existing'&&p&&f.invoice.dataset.for!==p.id){
-    const existingBatch=db.batches
-      .filter(batch=>batch.product===p.id&&batch.invoice)
-      .sort((a,b)=>String(b.received||'').localeCompare(String(a.received||''))||String(b.id||'').localeCompare(String(a.id||'')));
-    f.invoice.value=existingBatch[0]?.invoice||'';
-    f.invoice.dataset.for=p.id;
-  }else if(receiveMode==='existing'&&!p){
-    f.invoice.value='';
-    f.invoice.dataset.for='';
-  }
   const typedName=(f.product.value||'').trim().toLowerCase();
   const typedCategory=(f.category?.value||'').trim().toLowerCase();
   const unitAllowed=(p&&(p.category||'').toLowerCase()==='sausages')||(p&&(p.name||'').toLowerCase().includes('gizzard'))||

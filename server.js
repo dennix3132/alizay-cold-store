@@ -463,17 +463,14 @@ app.post('/api/batches', async (req, res) => {
   const grams = unit === 'unit' ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
   if (unit !== 'unit' && !grams) return error(res, 400, 'Quantity is too small.');
   await transaction(req, res, state => {
-    if (receiveMode === 'new' && state.batches.some(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase())) {
-      throw new Error('That invoice number has already been used.');
-    }
     let product = state.products.find(sameProduct);
-    if (receiveMode === 'existing') {
-      const invoiceBatch = state.batches.find(batch =>
-        batch.product === product?.id &&
-        String(batch.invoice || '').toLowerCase() === invoice.toLowerCase()
-      );
-      if (!invoiceBatch) throw new Error(`The invoice number ${invoice} does not belong to ${name}.`);
-    }
+    if (receiveMode === 'existing' && !product) throw new Error('Choose an existing product. It was not found.');
+    // A new invoice becomes its own batch. Repeating an invoice tops up the batch it created.
+    const invoiceBatches = state.batches.filter(batch => String(batch.invoice || '').toLowerCase() === invoice.toLowerCase());
+    const existingBatch = receiveMode === 'existing'
+      ? invoiceBatches.find(batch => batch.product === product.id)
+      : undefined;
+    if (invoiceBatches.length && !existingBatch) throw new Error('That invoice number has already been used.');
     if (!product) {
       if (actor.role !== 'ADMIN') throw new Error('Only an admin can create a new product.');
       const unitAllowedCategory=validateText(req.body.category || 'General', 'Category', 50);
@@ -492,14 +489,12 @@ app.post('/api/batches', async (req, res) => {
     } else {
       if (brand) product.brand = brand;
       const unitAllowed=product.category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
-      if(receiveMode !== 'existing'){
-        if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
-        if(!unitAllowed) product.unitPrice = 0;
-        if(!unitAllowed&&boxPrice) product.boxPrice = boxPrice;
-        if(unitAllowed) product.boxPrice = 0;
-        if (actor.role === 'ADMIN') {
-          if(req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
-        }
+      if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
+      if(!unitAllowed) product.unitPrice = 0;
+      if(!unitAllowed&&boxPrice) product.boxPrice = boxPrice;
+      if(unitAllowed) product.boxPrice = 0;
+      if (actor.role === 'ADMIN') {
+        if(req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
       }
     }
     if (box && receiveMode !== 'existing') {
@@ -510,13 +505,7 @@ app.post('/api/batches', async (req, res) => {
     }
     const supplier = 'Warehouse';
     if (supplier && !state.suppliers.includes(supplier)) state.suppliers.push(supplier);
-    if (receiveMode === 'existing') {
-      const existingBatch = state.batches.find(batch =>
-        batch.product === product.id &&
-        String(batch.invoice || '').toLowerCase() === invoice.toLowerCase()
-      );
-      if (!existingBatch) throw new Error(`The invoice number ${invoice} does not belong to ${name}.`);
-
+    if (existingBatch) {
       existingBatch.received = received;
       existingBatch.supplier = supplier;
       existingBatch.total = (existingBatch.total || 0) + cost;
