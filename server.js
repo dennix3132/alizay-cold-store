@@ -217,9 +217,11 @@ function wholeNumber(value, label) {
   return number;
 }
 
-// Sausages and gizzard are counted in units; a box of them holds a number of units.
-function isUnitProduct(category, name) {
-  return String(category || '').toLowerCase() === 'sausages' || String(name || '').toLowerCase().includes('gizzard');
+// A product is counted in units or by weight, as chosen when its stock was received.
+// Older products have no choice saved: sausages and gizzard use units, the rest use weight.
+function isUnitProduct(product) {
+  if (product.soldBy) return product.soldBy === 'unit';
+  return product.category.toLowerCase() === 'sausages' || product.name.toLowerCase().includes('gizzard');
 }
 
 function addLog(state, user, type, details) {
@@ -411,14 +413,14 @@ app.put('/api/products/:id', async (req, res) => {
   const unitsPerBox = req.body.unitsPerBox ? wholeNumber(req.body.unitsPerBox, 'number of units in a box') : 0;
   await transaction(req, res, state => {
     const product = productById(state, req.params.id);
-    const wasUnitProduct = isUnitProduct(product.category, product.name);
+    // Changing the category never changes how existing stock is counted.
+    const unitAllowed = isUnitProduct(product);
+    product.soldBy = unitAllowed ? 'unit' : 'kg';
     product.category = category;
-    const unitAllowed=category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
     if(!unitAllowed || price) product.price = price;
     product.unitPrice = unitAllowed ? unitPrice : 0;
-    if (wasUnitProduct && unitAllowed && boxPrice && !unitsPerBox) throw new Error(`Enter how many units are in a box of ${product.name}.`);
-    // A price for a box by weight does not carry over when a product becomes a unit product.
-    product.boxPrice = unitAllowed && !unitsPerBox ? 0 : boxPrice;
+    if (unitAllowed && boxPrice && !unitsPerBox) throw new Error(`Enter how many units are in a box of ${product.name}.`);
+    product.boxPrice = boxPrice;
     if (unitAllowed) product.unitsPerBox = unitsPerBox;
     else product.box = box;
     addLog(state, actor, 'PRICE_UPDATED', `${product.name}: ${unitAllowed ? `${money(product.unitPrice)}/unit` : `${money(product.price)}/kg`}`);
@@ -469,17 +471,18 @@ app.post('/api/batches', async (req, res) => {
   const boxPrice = req.body.boxPrice ? Math.round(positiveNumber(req.body.boxPrice, 'box price') * 100) : 0;
   const received = String(req.body.received || '');
   if (!received) return error(res, 400, 'Select the received date.');
-  const unit = ['box','unit'].includes(req.body.unit) ? req.body.unit : 'kg';
-  const unitProduct = isUnitProduct(existingProduct?.category || category, name);
-  if (unit === 'unit' && !unitProduct) return error(res, 400, 'Units are only available for sausages and gizzard.');
-  if (unit === 'kg' && unitProduct) return error(res, 400, `${name} is counted in units. Receive it as units or boxes.`);
+  // 'unitbox' is a box of units. A page opened before this option existed sends 'box' with unitsPerBox.
+  const sentUnit = req.body.unit === 'box' && Number(req.body.unitsPerBox) > 0 ? 'unitbox' : req.body.unit;
+  const unit = ['box', 'unitbox', 'unit'].includes(sentUnit) ? sentUnit : 'kg';
+  const inBoxes = unit === 'box' || unit === 'unitbox';
+  const inUnits = unit === 'unitbox' || unit === 'unit';
   const quantity = positiveNumber(req.body.quantity, 'quantity');
-  const costInput = positiveNumber(req.body.cost, unit === 'box' ? 'cost per box' : 'total cost');
-  const cost = unit === 'box' ? Math.round(costInput * quantity * 100) : Math.round(costInput * 100);
-  const box = unit === 'box' && !unitProduct ? Math.round(positiveNumber(req.body.boxKg, 'box weight') * 1000) : 0;
-  const unitsPerBox = unit === 'box' && unitProduct ? wholeNumber(req.body.unitsPerBox, 'number of units in a box') : 0;
-  if (unitProduct && !Number.isInteger(quantity)) return error(res, 400, `Enter a whole number of ${unitsPerBox ? 'boxes' : 'units'}.`);
-  const unitCount = unitProduct ? quantity * (unitsPerBox || 1) : 0;
+  const costInput = positiveNumber(req.body.cost, inBoxes ? 'cost per box' : 'total cost');
+  const cost = inBoxes ? Math.round(costInput * quantity * 100) : Math.round(costInput * 100);
+  const box = unit === 'box' ? Math.round(positiveNumber(req.body.boxKg, 'box weight') * 1000) : 0;
+  const unitsPerBox = unit === 'unitbox' ? wholeNumber(req.body.unitsPerBox, 'number of units in a box') : 0;
+  if (inUnits && !Number.isInteger(quantity)) return error(res, 400, `Enter a whole number of ${unitsPerBox ? 'boxes' : 'units'}.`);
+  const unitCount = inUnits ? quantity * (unitsPerBox || 1) : 0;
   const grams = unitCount ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
   if (!unitCount && !grams) return error(res, 400, 'Quantity is too small.');
   await transaction(req, res, state => {
@@ -491,6 +494,14 @@ app.post('/api/batches', async (req, res) => {
       ? invoiceBatches.find(batch => batch.product === product.id)
       : undefined;
     if (invoiceBatches.length && !existingBatch) throw new Error('That invoice number has already been used.');
+    const soldBy = inUnits ? 'unit' : 'kg';
+    if (product && isUnitProduct(product) !== inUnits) {
+      // Mixing the two would leave stock that cannot be sold, so switching waits until none is left.
+      if (state.batches.some(batch => batch.product === product.id && (batch.left > 0 || batch.unitLeft > 0))) {
+        throw new Error(`${product.name} still has stock counted ${inUnits ? 'in kg. Choose Boxes (kg)' : 'in units. Choose Boxes (Units)'}.`);
+      }
+      product.boxPrice = 0;
+    }
     if (!product) {
       if (actor.role !== 'ADMIN') throw new Error('Only an admin can create a new product.');
       const unitAllowedCategory=validateText(req.body.category || 'General', 'Category', 50);
@@ -501,16 +512,17 @@ app.post('/api/batches', async (req, res) => {
         category: unitAllowedCategory,
         brand,
         price: req.body.price ? Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100) : 0,
-        unitPrice: ((unitAllowedCategory.toLowerCase()==='sausages'||name.toLowerCase().includes('gizzard')) ? unitPrice : 0),
+        soldBy,
+        unitPrice: inUnits ? unitPrice : 0,
         boxPrice,
         box: 0
       };
       state.products.push(product);
     } else {
       if (brand) product.brand = brand;
-      const unitAllowed=product.category.toLowerCase()==='sausages'||product.name.toLowerCase().includes('gizzard');
-      if(unitAllowed&&unitPrice) product.unitPrice = unitPrice;
-      if(!unitAllowed) product.unitPrice = 0;
+      product.soldBy = soldBy;
+      if(inUnits&&unitPrice) product.unitPrice = unitPrice;
+      if(!inUnits) product.unitPrice = 0;
       if(boxPrice) product.boxPrice = boxPrice;
       if (actor.role === 'ADMIN') {
         if(req.body.price) product.price = Math.round(positiveNumber(req.body.price, 'selling price per kg') * 100);
@@ -628,8 +640,7 @@ app.post('/api/sales', async (req, res) => {
     for (const line of [...lines].sort((a, b) => Number(!!b.box) - Number(!!a.box))) {
       const product = productById(state, line.product);
       if (line.units) {
-        const unitProduct=(product.category||'').toLowerCase()==='sausages'||(product.name||'').toLowerCase().includes('gizzard');
-        if(!unitProduct) throw new Error(`Units are only available for sausages and gizzard.`);
+        if (!isUnitProduct(product)) throw new Error(`${product.name} is not sold in units. Remove it and add it again.`);
         const units = Math.floor(positiveNumber(line.units, 'unit quantity'));
         if (units !== Number(line.units)) throw new Error('Use a whole number of units.');
         const unitPrice = Math.round(positiveNumber(line.unitPrice || product.unitPrice, 'unit price'));
