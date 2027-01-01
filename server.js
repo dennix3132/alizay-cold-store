@@ -480,10 +480,13 @@ app.post('/api/batches', async (req, res) => {
   const costInput = positiveNumber(req.body.cost, inBoxes ? 'cost per box' : 'total cost');
   const cost = inBoxes ? Math.round(costInput * quantity * 100) : Math.round(costInput * 100);
   const box = unit === 'box' ? Math.round(positiveNumber(req.body.boxKg, 'box weight') * 1000) : 0;
+  // The weight of a box of units is kept for information; its stock is still counted in units.
+  const unitBoxWeight = unit === 'unitbox' && req.body.boxKg ? Math.round(positiveNumber(req.body.boxKg, 'box weight') * 1000) : 0;
   const unitsPerBox = unit === 'unitbox' ? wholeNumber(req.body.unitsPerBox, 'number of units in a box') : 0;
   if (inUnits && !Number.isInteger(quantity)) return error(res, 400, `Enter a whole number of ${unitsPerBox ? 'boxes' : 'units'}.`);
   const unitCount = inUnits ? quantity * (unitsPerBox || 1) : 0;
   const grams = unitCount ? 0 : Math.round((unit === 'box' ? quantity * box / 1000 : quantity) * 1000);
+  const unitBoxText = `${quantity} ${quantity === 1 ? 'box' : 'boxes'} (${units(unitCount)}${unitBoxWeight ? `, ${kg(unitBoxWeight)} per box` : ''})`;
   if (!unitCount && !grams) return error(res, 400, 'Quantity is too small.');
   await transaction(req, res, state => {
     let product = state.products.find(sameProduct);
@@ -535,6 +538,7 @@ app.post('/api/batches', async (req, res) => {
       product.box = box;
     }
     if (unitsPerBox) product.unitsPerBox = unitsPerBox;
+    if (unitBoxWeight) product.box = unitBoxWeight;
     const supplier = 'Warehouse';
     if (supplier && !state.suppliers.includes(supplier)) state.suppliers.push(supplier);
     if (existingBatch) {
@@ -552,11 +556,12 @@ app.post('/api/batches', async (req, res) => {
         existingBatch.left = (existingBatch.left || 0) + grams;
         existingBatch.cost = existingBatch.qty ? existingBatch.total * 1000 / existingBatch.qty : cost * 1000 / grams;
       }
-      if (box) existingBatch.box = existingBatch.box || box;
+      if (box || unitBoxWeight) existingBatch.box = existingBatch.box || box || unitBoxWeight;
+      if (unitsPerBox) existingBatch.unitsPerBox = existingBatch.unitsPerBox || unitsPerBox;
       addLog(state, actor, 'STOCK_RECEIVED', box
         ? `${quantity} × ${kg(box)} boxes added to ${product.name}`
         : unitCount
-          ? `${unitsPerBox ? `${quantity} ${quantity === 1 ? 'box' : 'boxes'} (${units(unitCount)})` : units(unitCount)} added to ${product.name}`
+          ? `${unitsPerBox ? unitBoxText : units(unitCount)} added to ${product.name}`
           : `${kg(grams)} added to ${product.name}`);
       return { ok: true };
     }
@@ -573,10 +578,10 @@ app.post('/api/batches', async (req, res) => {
       total: cost,
       ...(unitCount ? { unitCount, unitLeft: unitCount } : {}),
       ...(unitsPerBox ? { unitsPerBox } : {}),
-      ...(box ? { box } : {})
+      ...(box || unitBoxWeight ? { box: box || unitBoxWeight } : {})
     };
     state.batches.push(batch);
-    addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${unitsPerBox ? `${quantity} ${quantity === 1 ? 'box' : 'boxes'} (${units(unitCount)})` : unitCount ? units(unitCount) : kg(grams)} of ${product.name}`);
+    addLog(state, actor, 'STOCK_RECEIVED', box ? `${grams / box} × ${kg(box)} boxes of ${product.name}` : `${unitsPerBox ? unitBoxText : unitCount ? units(unitCount) : kg(grams)} of ${product.name}`);
     return { ok: true };
   });
 });
