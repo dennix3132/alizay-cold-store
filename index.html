@@ -549,7 +549,7 @@ const views={
 home(){
   const today=valid(daySales(day())), total=sum(today,s=>s.total), profit=total-sum(today,s=>s.cost);
   const cards=[
-   ['sales','Units in stock',kg(sum(db.products,p=>available(p.id))),'Available across active batches','M12 3l8 4.500v9L12 21l-8-4.500v-9zM4 7.500l8 4.500 8-4.500M12 12v9','inventory'],
+   ['sales','Units in stock','','Available across active batches','M12 3l8 4.500v9L12 21l-8-4.500v-9zM4 7.500l8 4.500 8-4.500M12 12v9','inventory'],
    ['','Sales today',money(total),`${today.length} sales recorded`,'M4 4h16v16H4zM8 9h8M8 13h8M8 17h4','sales'],
    ['','Record a sale','New transaction','Sell stock and update inventory','M3 4h2l2.500 11h10L20 7H6M9 20h.01M17 20h.01','sale'],
    ...(admin()?[['','Receive stock','Add a batch','Record incoming stock','M12 4v11M7 11l5 5 5-5M5 20h14','receive']]:[]),
@@ -558,7 +558,7 @@ home(){
    ['','Product prices',`${db.products.length} products`,admin()?'Review and update selling prices':'View selling prices','M4 4h7l9 9-7 7-9-9zM8 8h.01','prices'],
    ['a','Daily sales and profit',money(profit),'Today’s estimated profit','M4 4v16h16M7 15l4-4 3 3 5-6','profit'],
    ['a','Activity log',`${db.log.filter(l=>day(l.at)===day()).length} today`, 'Check today and previous days','M3 12h4l3-7 4 14 3-7h4','log']];
-  return `<h1>Dashboard</h1><p class="sub">Coldstore operations at a glance</p>${admin()&&!db.products.length?'<p><button class="btn add" onclick="loadSamples()">Load test products</button></p>':''}<div class="grid">${cards.filter(c=>c[0]!=='a'||admin()).map(c=>`<button class="card" style="--c:${COLOURS[c[1]]}" onclick="go('${c[5]}')">${icon(c[4])}<div><strong>${c[1]}</strong><span class="big">${c[2]}</span><small>${c[3]}</small></div><b>›</b></button>`).join('')}</div>`;
+  return `<h1>Dashboard</h1><p class="sub">Coldstore operations at a glance</p>${admin()&&!db.products.length?'<p><button class="btn add" onclick="loadSamples()">Load test products</button></p>':''}<div class="grid">${cards.filter(c=>c[0]!=='a'||admin()).map(c=>`<button class="card" style="--c:${COLOURS[c[1]]}" onclick="go('${c[5]}')">${icon(c[4])}<div><strong>${c[1]}</strong>${c[2]?`<span class="big">${c[2]}</span>`:''}<small>${c[3]}</small></div><b>›</b></button>`).join('')}</div>`;
 },
 sales(){
   const list=daySales(day());
