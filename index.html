@@ -358,6 +358,7 @@ function validateReceiveForm(form){
   const unitProduct=form.unit.value==='unitbox';
   if(unitProduct){
     if(!Number.isInteger(Number(form.qty.value)))markFormErrors(form,['qty'],'Enter a whole number of boxes.');
+    if(form.boxsize.value==='other'&&!(Number(form.boxkg.value)>0))markFormErrors(form,['boxkg'],'Enter the box weight.');
     if(!(Number.isInteger(Number(form.unitsPerBox.value))&&Number(form.unitsPerBox.value)>0))markFormErrors(form,['unitsPerBox'],'Enter how many units are in one box.');
   }else{
     if(!form.boxsize?.value)markFormErrors(form,['boxsize'],'Choose the weight of one box.');
@@ -460,7 +461,10 @@ const batchStockBreakdown=batch=>{
   const p=product(batch.product);
   if(!p)return'–';
   const unitAllowed=isUnit(p);
-  if(unitAllowed)return`${batch.unitLeft||0} ${(batch.unitLeft||0)===1?'UNIT':'UNITS'}`;
+  if(unitAllowed){
+    const left=batch.unitLeft||0, weight=batch.box&&batch.unitsPerBox?left/batch.unitsPerBox*batch.box:0;
+    return`${left} ${left===1?'UNIT':'UNITS'}${weight?` (${kg(weight)})`:''}`;
+  }
   const box=boxOf(batch);
   if(!box)return `${+(batch.left/1000).toFixed(3)} KGS`;
   const boxes=Math.floor(batch.left/box);
@@ -612,7 +616,7 @@ receive(){
   <p class="muted">${admin()?'Type a product name. If it doesn’t exist, it will be created automatically.':'Choose an existing product. Only an admin can create new ones.'}</p>
   <div class="row" id="newp"><label>Category (new product)<input name="category" list="clist" placeholder="Pick or type"></label><datalist id="clist">${[...new Set(['Fish','Chicken','Meat','Sausages',...db.products.map(p=>p.category)])].map(c=>`<option value="${esc(c)}">`).join('')}</datalist></div>
   <div class="row">${field('Received date','received','date',`value="${day()}"`)}</div>
-  <div class="row">${select('Receive as','unit','<option value="box">Boxes (kg)</option><option value="unitbox">Boxes (Units)</option>','oninput="this.dataset.chosen=1" onchange="receiveHints()"')}<label>Number of boxes<input name="qty" type="number" min="0" step="any"></label><label id="bw">Weight of one box<select name="boxsize" onchange="receiveHints()"><option value="" hidden>Choose box weight</option><option value="10">10 kg</option><option value="15">15 kg</option><option value="other">Other weight</option></select></label><label id="bo">Other box weight (kg)<input name="boxkg" type="number" min="0" step="any"></label><label id="ub" style="display:none">How many units are in one box?<input name="unitsPerBox" type="number" min="1" step="1"></label></div>
+  <div class="row">${select('Receive as','unit','<option value="box">Boxes (kg)</option><option value="unitbox">Boxes (Units)</option>','oninput="this.dataset.chosen=1" onchange="receiveHints()"')}<label>Number of boxes<input name="qty" type="number" min="0" step="any"></label><label id="bw"><span id="bwlabel">Weight of one box</span><select name="boxsize" onchange="receiveHints()"><option value="">Choose box weight</option><option value="10">10 kg</option><option value="15">15 kg</option><option value="other">Other weight</option></select></label><label id="bo">Other box weight (kg)<input name="boxkg" type="number" min="0" step="any"></label><label id="ub" style="display:none">How many units are in one box?<input name="unitsPerBox" type="number" min="1" step="1"></label></div>
   <div class="row"><label>Cost per box (GH₵)<input name="cost" type="number" min="0" step="0.01" oninput="receiveHints()"></label>${admin()?field('Selling price / kg (GH₵)','price','number','min="0" step="0.01"'):''}${admin()?`<label id="unitPriceField" style="display:none">Selling price / unit (GH₵)<input name="unitPrice" type="number" min="0" step="0.01"></label>`:''}${admin()?`<label id="boxPriceField" style="display:none">Selling price / box (GH₵)<input name="boxPrice" type="number" min="0" step="0.01"></label>`:''}<label id="boxtotal" style="display:none">Calculated total (GH₵)<input name="boxtotal" type="text" readonly></label></div><p id="costhint" class="muted"></p><button class="btn add">Add batch</button></form>`);
 },
 inventory(){
@@ -1194,13 +1198,13 @@ function receiveHints(){
     f.boxsize.value=['','10','15'].includes(w)?w:'other'; f.boxkg.value=w;
   }
   $('#ub').style.display=unitAllowed?'':'none';
-  $('#bw').style.display=unitAllowed?'none':'';
-  $('#bo').style.display=!unitAllowed&&f.boxsize.value==='other'?'':'none';
-  const quantity=Number(f.qty.value), cost=Number(f.cost.value), perBox=Number(unitAllowed?f.unitsPerBox.value:f.boxsize.value==='other'?f.boxkg.value:f.boxsize.value);
+  $('#bwlabel').textContent=`Weight of one box${unitAllowed?' (optional)':''}`;
+  $('#bo').style.display=f.boxsize.value==='other'?'':'none';
+  const quantity=Number(f.qty.value), cost=Number(f.cost.value), boxKg=Number(f.boxsize.value==='other'?f.boxkg.value:f.boxsize.value), perBox=unitAllowed?Number(f.unitsPerBox.value):boxKg;
   const ready=quantity>0&&cost>0;
   $('#boxtotal').style.display='';
   f.boxtotal.value=ready?(quantity*cost).toFixed(2):'';
-  $('#costhint').textContent=ready&&perBox>0?`${unitAllowed?unitsText(quantity*perBox):`${+(quantity*perBox).toFixed(3)} kg`} in total · cost works out to ${money(cost/perBox*100)} per ${unitAllowed?'unit':'kg'}`:'';
+  $('#costhint').textContent=ready&&perBox>0?`${unitAllowed?unitsText(quantity*perBox)+(boxKg>0?` (${+(quantity*boxKg).toFixed(3)} kg)`:''):`${+(quantity*perBox).toFixed(3)} kg`} in total · cost works out to ${money(cost/perBox*100)} per ${unitAllowed?'unit':'kg'}`:'';
 }
 async function receive(f){
   validateReceiveForm(f);
