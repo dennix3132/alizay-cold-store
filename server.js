@@ -254,6 +254,50 @@ function availableUnits(state, productId) {
     .reduce((total, batch) => total + batch.unitLeft, 0);
 }
 
+// Takes stock from the oldest deliveries first. `key` is 'units' or 'grams'.
+function takeStock(state, product, key, quantity, box = 0) {
+  const inUnits = key === 'units';
+  const stock = inUnits ? availableUnits(state, product.id) : available(state, product.id, box);
+  if (quantity > stock) {
+    throw new Error(inUnits
+      ? `Only ${stock} units of ${product.name} available.`
+      : `Only ${kg(stock)} of ${product.name} available${box ? ` in ${kg(box)} boxes` : ''}.`);
+  }
+  const batches = inUnits
+    ? state.batches.filter(batch => batch.product === product.id && batch.unitLeft > 0).sort((a, b) => a.received.localeCompare(b.received))
+    : liveBatches(state, product.id, box);
+  const from = [];
+  let cost = 0;
+  let remaining = quantity;
+  for (const batch of batches) {
+    if (!remaining) break;
+    const take = Math.min(remaining, inUnits ? batch.unitLeft : batch.left);
+    if (inUnits) batch.unitLeft -= take;
+    else batch.left -= take;
+    remaining -= take;
+    cost += take * (batch.cost || 0) / (inUnits ? 1 : 1000);
+    from.push({ batch: batch.id, [key]: take, cost: batch.cost || 0 });
+  }
+  return { from, cost };
+}
+
+// How a recorded line was sold: in kg, in units, or in boxes, with its price for one of those.
+function soldAs(item) {
+  if (item.unitBoxes) return { measure: 'box', quantity: item.unitBoxes, price: item.boxPrice, size: item.units / item.unitBoxes };
+  if (item.units) return { measure: 'unit', quantity: item.units, price: item.price, size: 1 };
+  if (item.box) return { measure: 'box', quantity: item.grams / item.box, price: item.boxPrice || Math.round(item.box * item.price / 1000), size: item.box };
+  return { measure: 'kg', quantity: item.grams / 1000, price: item.price, size: 1000 };
+}
+
+function quantityText(item) {
+  const sold = soldAs(item);
+  const boxes = sold.quantity === 1 ? 'box' : 'boxes';
+  if (item.unitBoxes) return `${sold.quantity} ${boxes} (${units(item.units)})`;
+  if (item.units) return units(item.units);
+  if (item.box) return `${+sold.quantity.toFixed(2)} × ${kg(item.box)} ${boxes}`;
+  return kg(item.grams);
+}
+
 // Locks the shop record while it changes, so two sales can never overwrite each other.
 // The response is only sent once PostgreSQL has confirmed the save.
 async function transaction(req, res, mutation, { revokeSessionsFor } = {}) {
@@ -650,7 +694,6 @@ app.post('/api/sales', async (req, res) => {
         if (units !== Number(line.units)) throw new Error('Use a whole number of units.');
         const unitPrice = Math.round(positiveNumber(line.unitPrice || product.unitPrice, 'unit price'));
         if (!product.unitPrice || product.unitPrice !== unitPrice) throw new Error(`The unit price of ${product.name} has changed. Remove it and add it again.`);
-        if (units > availableUnits(state, product.id)) throw new Error(`Only ${availableUnits(state, product.id)} units of ${product.name} available.`);
         const boxes = line.unitBoxes ? wholeNumber(line.unitBoxes, 'number of boxes') : 0;
         const boxPrice = product.boxPrice || (product.unitsPerBox || 0) * product.unitPrice;
         if (boxes && (units !== boxes * product.unitsPerBox || Number(line.boxPrice) !== boxPrice)) {
@@ -663,16 +706,9 @@ app.post('/api/sales', async (req, res) => {
         const unitText = `${units} ${units === 1 ? 'unit' : 'units'}`;
         line.qtyText = boxes ? `${boxes} ${boxes === 1 ? 'box' : 'boxes'} (${unitText})` : unitText;
         total += lineAmount;
-        let remaining = units;
-        line.from = [];
-        for (const batch of state.batches.filter(batch => batch.product === product.id && batch.unitLeft > 0).sort((a, b) => a.received.localeCompare(b.received))) {
-          if (!remaining) break;
-          const take = Math.min(remaining, batch.unitLeft);
-          batch.unitLeft -= take;
-          remaining -= take;
-          cost += take * (batch.cost || 0);
-          line.from.push({ batch: batch.id, units: take });
-        }
+        const taken = takeStock(state, product, 'units', units);
+        line.from = taken.from;
+        cost += taken.cost;
         continue;
       }
       const box = line.box ? Math.round(positiveNumber(line.box, 'box weight')) : 0;
@@ -685,7 +721,6 @@ app.post('/api/sales', async (req, res) => {
         throw new Error(`The price of ${product.name} has changed. Remove it and add it again.`);
       }
       const grams = Math.round(positiveNumber(line.grams, 'quantity'));
-      if (grams > available(state, product.id, box)) throw new Error(`Only ${kg(available(state, product.id, box))} of ${product.name} available${box ? ` in ${kg(box)} boxes` : ''}.`);
       const boxCount=box?grams/box:0;
       const boxAmount=product.boxPrice || Math.round(box*product.price/1000);
       const lineAmount = box
@@ -694,22 +729,16 @@ app.post('/api/sales', async (req, res) => {
       line.amount = lineAmount;
       line.name = product.name;
       line.price = product.price;
+      if (box) line.boxPrice = boxAmount;
       line.qtyText = box
         ? `${+(grams / box).toFixed(2)} × ${kg(box)} ${grams / box === 1 ? 'box' : 'boxes'}`
         : (typeof line.qtyText === 'string' && line.qtyText.length <= 100
           ? line.qtyText
           : `${+(grams / 1000).toFixed(3)} kg`);
       total += lineAmount;
-      let remaining = grams;
-      line.from = [];
-      for (const batch of liveBatches(state, product.id, box)) {
-        if (!remaining) break;
-        const take = Math.min(remaining, batch.left);
-        batch.left -= take;
-        remaining -= take;
-        cost += take * batch.cost / 1000;
-        line.from.push({ batch: batch.id, grams: take });
-      }
+      const taken = takeStock(state, product, 'grams', grams, box);
+      line.from = taken.from;
+      cost += taken.cost;
     }
     const payment = ['Cash', 'Mobile Money'].includes(req.body.payment) ? req.body.payment : 'Cash';
     const paidInput = req.body.paid === '' || req.body.paid == null ? NaN : Number(req.body.paid);
@@ -751,6 +780,168 @@ app.post('/api/sales/:id/void', async (req, res) => {
     }));
     addLog(state, actor, 'SALE_CANCELLED', `${sale.no}: ${money(sale.total)}`);
     return { ok: true };
+  });
+});
+
+// Corrects a recorded sale of any day. Only the differences move stock and cost, and every
+// change is kept on the sale with who made it and why.
+app.post('/api/sales/:id/adjust', async (req, res) => {
+  const actor = await requireAdmin(req, res);
+  if (!actor) return;
+  const reason = validateText(req.body.reason, 'Reason for the change', 300);
+  const rows = Array.isArray(req.body.items) ? req.body.items : [];
+  if (!rows.length) return error(res, 400, 'Keep at least one product, or cancel the sale instead.');
+  const paid = Math.round(positiveNumber(req.body.paid, 'amount paid') * 100);
+  await transaction(req, res, state => {
+    const sale = state.sales.find(candidate => candidate.id === req.params.id);
+    if (!sale) throw new Error('Sale not found.');
+    if (sale.voided) throw new Error('This sale was cancelled, so it cannot be adjusted.');
+    if ((sale.adjustments || []).length !== Number(req.body.version)) {
+      throw new Error('This sale has been adjusted since you opened it. Close this form and open it again.');
+    }
+    const keyOf = item => (item.units ? 'units' : 'grams');
+    const batchOf = allocation => state.batches.find(candidate => candidate.id === allocation.batch);
+    const costOf = (key, quantity, rate) => quantity * rate / (key === 'units' ? 1 : 1000);
+
+    // Older sales did not save the cost of each delivery used. Take it from the delivery, or share
+    // out what is left of the sale's cost when the delivery itself has been deleted.
+    let unexplained = sale.cost;
+    let weight = 0;
+    const unknown = [];
+    for (const item of sale.items) {
+      const key = keyOf(item);
+      for (const allocation of item.from) {
+        allocation.cost ??= batchOf(allocation)?.cost;
+        if (allocation.cost == null) {
+          const share = item.amount * allocation[key] / item[key];
+          weight += share;
+          unknown.push({ allocation, key, share });
+        } else unexplained -= costOf(key, allocation[key], allocation.cost);
+      }
+    }
+    for (const { allocation, key, share } of unknown) {
+      allocation.cost = Math.max(0, unexplained) * share / weight / costOf(key, allocation[key], 1);
+    }
+
+    const before = { total: sale.total, cost: sale.cost, paid: sale.paid, payment: sale.payment, customer: sale.customer };
+    const changes = [];
+    let cost = sale.cost;
+    const giveBack = (item, quantity) => {
+      const key = keyOf(item);
+      let remaining = quantity;
+      for (const allocation of [...item.from].reverse()) {
+        if (!remaining) break;
+        const amount = Math.min(remaining, allocation[key]);
+        const batch = batchOf(allocation);
+        if (batch && key === 'units') batch.unitLeft = (batch.unitLeft || 0) + amount;
+        if (batch && key === 'grams') batch.left += amount;
+        allocation[key] -= amount;
+        remaining -= amount;
+        cost -= costOf(key, amount, allocation.cost);
+      }
+      item.from = item.from.filter(allocation => allocation[key] > 0);
+    };
+    const target = (measure, quantity, size, label) => {
+      if (measure === 'kg' || size.weighed) {
+        const grams = Math.round(positiveNumber(quantity, label) * size.each);
+        if (!grams) throw new Error('Quantity is too small.');
+        return grams;
+      }
+      return wholeNumber(quantity, label) * size.each;
+    };
+
+    const kept = new Map();
+    for (const row of rows.filter(candidate => candidate.index != null)) {
+      if (!sale.items[row.index] || kept.has(row.index)) throw new Error('The products of this sale could not be matched. Open it again.');
+      kept.set(row.index, row);
+    }
+    // Everything coming back is returned first, so it can be used by what is added.
+    const increases = [];
+    sale.items.forEach((item, index) => {
+      const row = kept.get(index);
+      if (!row) {
+        changes.push(`${item.name} (${item.qtyText}) removed`);
+        giveBack(item, item[keyOf(item)]);
+        return;
+      }
+      const key = keyOf(item);
+      const sold = soldAs(item);
+      const wanted = row.quantity == null ? item[key]
+        : target(sold.measure, row.quantity, { each: sold.size, weighed: key === 'grams' }, `quantity of ${item.name}`);
+      const price = row.price == null ? sold.price : Math.round(positiveNumber(row.price, `price of ${item.name}`) * 100);
+      if (!price) throw new Error(`Enter a valid price of ${item.name}.`);
+      const difference = wanted - item[key];
+      if (!difference && price === sold.price) return;
+      if (difference) {
+        if (difference < 0) giveBack(item, -difference);
+        else increases.push({ item, key, difference });
+        const oldText = item.qtyText;
+        item[key] = wanted;
+        if (item.unitBoxes) item.unitBoxes = wanted / sold.size;
+        item.qtyText = quantityText(item);
+        changes.push(`${item.name}: ${oldText} → ${item.qtyText}`);
+      }
+      if (price !== sold.price) {
+        changes.push(`${item.name}: ${money(sold.price)} → ${money(price)} per ${sold.measure}`);
+        if (sold.measure === 'box') {
+          item.boxPrice = price;
+          if (key === 'grams') item.price = Math.round(price * 1000 / item.box);
+        } else {
+          item.price = price;
+          if (item.unitPrice) item.unitPrice = price;
+        }
+      }
+      item.amount = roundedPurchaseCents(Number((soldAs(item).quantity * price).toFixed(6)));
+    });
+    for (const { item, key, difference } of increases) {
+      const product = state.products.find(candidate => candidate.id === item.product);
+      if (!product) throw new Error(`${item.name} has been deleted from the products, so its quantity can only be reduced.`);
+      const taken = takeStock(state, product, key, difference, item.box || 0);
+      item.from.push(...taken.from);
+      cost += taken.cost;
+    }
+
+    const items = sale.items.filter((item, index) => kept.has(index));
+    for (const row of rows.filter(candidate => candidate.index == null)) {
+      const product = productById(state, row.product);
+      const byUnit = isUnitProduct(product);
+      const measure = row.measure === 'box' ? 'box' : byUnit ? 'unit' : 'kg';
+      let size = byUnit ? 1 : 1000;
+      if (measure === 'box') {
+        size = byUnit ? product.unitsPerBox : product.box || Math.min(...liveBatches(state, product.id).map(batch => batch.box).filter(Boolean));
+        if (!Number.isFinite(size) || !size) throw new Error(`Set the box size of ${product.name} first (Product prices).`);
+      }
+      const price = Math.round(positiveNumber(row.price, `price of ${product.name}`) * 100);
+      if (!price) throw new Error(`Enter a valid price of ${product.name}.`);
+      const quantity = target(measure, row.quantity, { each: size, weighed: !byUnit }, `quantity of ${product.name}`);
+      const taken = takeStock(state, product, byUnit ? 'units' : 'grams', quantity, !byUnit && measure === 'box' ? size : 0);
+      cost += taken.cost;
+      const boxed = measure === 'box';
+      const item = byUnit
+        ? { product: product.id, name: product.name, units: quantity, grams: 0, box: 0, unitBoxes: boxed ? quantity / size : 0, unitsPerBox: boxed ? size : 0, boxPrice: boxed ? price : 0, price: boxed ? product.unitPrice : price, unitPrice: boxed ? product.unitPrice : price }
+        : { product: product.id, name: product.name, grams: quantity, box: boxed ? size : 0, ...(boxed ? { boxPrice: price } : {}), price: boxed ? Math.round(price * 1000 / size) : price };
+      item.qtyText = quantityText(item);
+      item.amount = roundedPurchaseCents(Number((soldAs(item).quantity * price).toFixed(6)));
+      item.from = taken.from;
+      items.push(item);
+      changes.push(`${item.name} (${item.qtyText}) added`);
+    }
+
+    sale.items = items;
+    sale.total = items.reduce((total, item) => total + item.amount, 0);
+    sale.cost = Math.max(0, Math.round(cost));
+    sale.customer = String(req.body.customer || '').trim().slice(0, 100) || 'Walk-in customer';
+    if (['Cash', 'Mobile Money'].includes(req.body.payment)) sale.payment = req.body.payment;
+    sale.paid = paid;
+    if (paid < sale.total) throw new Error(`The amount paid is less than the new total of ${money(sale.total)}.`);
+    if (sale.customer !== before.customer) changes.push(`Customer: ${before.customer} → ${sale.customer}`);
+    if (sale.payment !== before.payment) changes.push(`Payment: ${before.payment} → ${sale.payment}`);
+    if (sale.paid !== before.paid) changes.push(`Amount paid: ${money(before.paid)} → ${money(sale.paid)}`);
+    if (!changes.length) throw new Error('Nothing has been changed yet.');
+    if (sale.total !== before.total) changes.push(`Total: ${money(before.total)} → ${money(sale.total)}`);
+    sale.adjustments = [...(sale.adjustments || []), { at: Date.now(), by: actor.name, reason, changes, before }];
+    addLog(state, actor, 'SALE_ADJUSTED', `${sale.no}: ${changes.join('; ')}. Reason: ${reason}`);
+    return { sale };
   });
 });
 

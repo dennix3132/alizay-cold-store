@@ -151,6 +151,16 @@ button.btn:disabled{opacity:.4;cursor:not-allowed;filter:none}
 #msg strong{display:inline;margin-right:6px}
 #overlay{position:fixed;inset:0;background:#0008;display:none;overflow:auto;padding:30px 12px;z-index:5}
 .rbox{background:#fff;width:340px;margin:auto;padding:18px;border-radius:5px}
+#adjust{position:fixed;inset:0;background:#0008;display:none;overflow:auto;padding:30px 12px;z-index:5}
+#adjust form{max-width:720px;margin:auto;background:#fff;padding:22px;border-radius:5px}
+#adjust h2{margin-top:0}
+.adjust-item{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr) auto auto;gap:10px;align-items:end;border-bottom:1px solid #d8e0e7;padding:10px 0}
+.adjust-item>div{align-self:center}
+.adjust-item>b{align-self:center;min-width:90px;text-align:right}
+#adjustadd{margin:14px 0}
+#adjusttotal{background:#e8edf7;padding:12px;margin:12px 0;line-height:1.6}
+.adjusted{display:block;color:#8a5a00;font-size:13px;margin-top:3px}
+@media(max-width:600px){#adjust form{padding:14px}.adjust-item{grid-template-columns:1fr 1fr}.adjust-item>div{grid-column:1/-1}.adjust-item>b{text-align:left}}
 #receipt{font:13px/1.45 "Courier New",monospace;color:#000}
 #receipt h3{text-align:center;margin:0;font-size:17px}
 #receipt .c{text-align:center}
@@ -275,6 +285,7 @@ input:focus,select:focus{outline:2px solid var(--penn)}
 <body>
 <header></header>
 <main></main>
+<div id="adjust" role="dialog" aria-modal="true" aria-label="Adjust sale"></div>
 <div id="overlay"><div class="rbox"><div id="receipt"></div><div class="actions"><button class="btn" onclick="printNow()">Print receipt</button><button class="btn alt" onclick="closeReceipt()">Close</button></div></div></div>
 <div id="msg" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
@@ -483,12 +494,19 @@ const batchStockBreakdown=batch=>{
   }
   return parts.join(' and ')||'0 KGS';
 };
+/* weight and units are different measures, so they are totalled separately */
+function totalStock(){
+  const grams=sum(db.products,p=>available(p.id)), counted=db.batches.filter(b=>b.unitLeft>0), units=sum(counted,b=>b.unitLeft);
+  const weight=counted.every(b=>b.box&&b.unitsPerBox)?sum(counted,b=>b.unitLeft/b.unitsPerBox*b.box):0;
+  return [grams&&kg(grams),units&&`${unitsText(units)}${weight?` (${kg(weight)})`:''}`].filter(Boolean).join(' + ')||'0 kg';
+}
 const boxCounts=pid=>stockBreakdown(pid);
 const product=id=>db.products.find(p=>p.id===id);
 const lastCost=pid=>{const b=db.batches.filter(x=>x.product===pid).pop();return b?money(b.cost):'–'};
 const daySales=d=>db.sales.filter(s=>day(s.at)===d);
 const sum=(a,f)=>a.reduce((s,x)=>s+f(x),0);
 const valid=a=>a.filter(s=>!s.voided);
+const soldItems=s=>s.items.map(i=>`${esc(i.name)} (${esc(i.qtyText)})`).join(', ')+(admin()?(s.adjustments||[]).map(a=>`<span class="adjusted">Adjusted ${new Date(a.at).toLocaleDateString('en-GB',GHANA)} ${time(a.at)} by ${esc(a.by)}: ${esc(a.reason)}</span>`).join(''):'');
 const shiftDay=(date,days)=>{
   const d=new Date(`${date}T12:00:00Z`);
   d.setUTCDate(d.getUTCDate()+days);
@@ -562,8 +580,8 @@ home(){
 },
 sales(){
   const list=daySales(day());
-  return titled('Sales today',`<div class="panel"><h2>Today’s total: ${money(sum(valid(list),s=>s.total))}</h2>${table(['Time','Cashier','Customer','Items','Total','Amount paid','Receipt'],list.map(s=>tr([time(s.at),esc(s.cashier),esc(s.customer),s.items.map(i=>`${esc(i.name)} (${esc(i.qtyText)})`).join(', '),money(s.total),money(s.paid),
-  s.voided?'<span class="tag bad">CANCELLED</span>':`<button class="btn small" onclick="showReceipt('${s.id}')">Print</button> ${admin()?`<button class="btn alt small" onclick="voidSale('${s.id}')">Cancel sale</button>`:''}`])),'No sales recorded today.')}</div>`);
+  return titled('Sales today',`<div class="panel"><h2>Today’s total: ${money(sum(valid(list),s=>s.total))}</h2>${table(['Time','Cashier','Customer','Items','Total','Amount paid','Balance','Receipt'],list.map(s=>tr([time(s.at),esc(s.cashier),esc(s.customer),soldItems(s),money(s.total),money(s.paid),s.voided?'–':money(s.paid-s.total),
+  s.voided?'<span class="tag bad">CANCELLED</span>':`<button class="btn small" onclick="showReceipt('${s.id}')">Print</button> ${admin()?`<button class="btn small" onclick="adjustSale('${s.id}')">Adjust</button> <button class="btn alt small" onclick="voidSale('${s.id}')">Cancel sale</button>`:''}`])),'No sales recorded today.')}</div>`);
 },
 sale(){
   const cats=[...new Set(db.products.map(p=>p.category))].sort();
@@ -627,7 +645,7 @@ inventory(){
     const removeButton=admin()?`<button class="btn danger small" onclick="writeOff('${b.id}')">Remove</button>`:'';
     return tr([p.sku,esc(p.name)+(p.brand?` · ${esc(p.brand)}`:''),b.code,esc(b.invoice||'–'),onHand,b.received||'–',`<span class="stock-status ${stockStatusData.className}">${stockStatusData.label}</span>`,removeButton]);
   });
-  return titled('Current inventory',`<div class="panel"><h2>Current inventory</h2>${table(['SKU','Product','Batch','Invoice','On hand','Received','Status','Actions'],rows,'No stock on hand.')}</div>`);
+  return titled('Current inventory',`<div class="panel"><h2>Total stock available: ${totalStock()}</h2>${table(['SKU','Product','Batch','Invoice','On hand','Received','Status','Actions'],rows,'No stock on hand.')}</div>`);
 },
 staff(){
   return titled('Staff accounts',`<div class="panel"><h2>Staff accounts</h2>${table(['Name','Username','Role','Status','Actions'],db.users.map(u=>tr([esc(u.name),esc(u.username),u.role,u.active?'<span class="tag">ACTIVE</span>':'<span class="tag bad">DISABLED</span>',`<button class="btn small" onclick="resetPw('${u.id}')">New password</button> ${u.id!==me?`<button class="btn alt small" onclick="toggleUser('${u.id}')">${u.active?'Disable':'Enable'}</button>`:''}`])))}
@@ -644,7 +662,7 @@ profit(){
   const bought=db.batches.filter(b=>b.received===profitDay);
   return titled('Daily sales and profit',`<div class="panel"><h2>Daily sales &amp; profit</h2><p class="muted">Select a day to view its recorded purchases and sales.</p><label>Choose day<input type="date" value="${profitDay}" onchange="profitDay=this.value;render()"></label>
   <div class="stats"><div>Sales<b class="big">${money(s)}</b></div><div>Cost of goods<b class="big" style="color:inherit">${money(c)}</b></div><div>Profit<b class="big">${money(s-c)}</b></div></div>
-  <h2>Sales</h2>${table(['Time','Staff','Customer','Products purchased','Sales','Cost','Profit'],v.map(x=>tr([time(x.at),esc(x.cashier),esc(x.customer),x.items.map(i=>`${esc(i.name)} (${esc(i.qtyText)})`).join(', '),money(x.total),money(x.cost),money(x.total-x.cost)])),'No sales recorded for this day.')}
+  <h2>Sales</h2>${table(['Time','Staff','Customer','Products purchased','Sales','Cost','Profit','Actions'],v.map(x=>tr([time(x.at),esc(x.cashier),esc(x.customer),soldItems(x),money(x.total),money(x.cost),money(x.total-x.cost),`<button class="btn small" onclick="adjustSale('${x.id}')">Adjust</button>`])),'No sales recorded for this day.')}
   <h2>Stock received</h2>${table(['Product','Supplier','Invoice','Quantity','Total cost'],bought.map(b=>tr([esc(product(b.product).name),esc(b.supplier||'–'),esc(b.invoice||'–'),b.unitCount?unitsText(b.unitCount):kg(b.qty),money(b.total??Math.round(b.qty*b.cost/1000))])),'No stock received on this day.')}</div>`);
 },
 log(){
@@ -1073,6 +1091,82 @@ function voidSale(id){
   if(!confirm('Cancel this sale and return the stock?'))return;
   act(()=>api(`/api/sales/${encodeURIComponent(id)}/void`,{method:'POST'}));
 }
+/* ---- Adjust a recorded sale (admins, any day) ---- */
+let adjusting=null;
+function soldAs(i){
+  if(i.unitBoxes)return{measure:'box',quantity:i.unitBoxes,price:i.boxPrice};
+  if(i.units)return{measure:'unit',quantity:i.units,price:i.price};
+  if(i.box)return{measure:'box',quantity:i.grams/i.box,price:i.boxPrice||Math.round(i.box*i.price/1000)};
+  return{measure:'kg',quantity:i.grams/1000,price:i.price};
+}
+const MEASURES={kg:['Quantity (kg)','Price / kg (GH₵)'],unit:['Number of units','Price / unit (GH₵)'],box:['Number of boxes','Price / box (GH₵)']};
+function adjustSale(id){
+  const s=db.sales.find(x=>x.id===id);
+  if(!s||!admin())return;
+  adjusting={sale:s,rows:s.items.map((i,index)=>{
+    const sold=soldAs(i), quantity=String(+sold.quantity.toFixed(3)), price=String(sold.price/100);
+    return{index,name:i.name,was:i.qtyText,measure:sold.measure,quantity,price,oldQuantity:quantity,oldPrice:price,oldAmount:i.amount};
+  })};
+  const stocked=db.products.filter(p=>isUnit(p)?availableUnits(p.id)>0:available(p.id)>0).map(p=>[p.id,p.name]);
+  $('#adjust').innerHTML=`<form data-form="adjust" novalidate><h2>Adjust sale ${esc(s.no)}</h2><p class="muted">Recorded ${new Date(s.at).toLocaleDateString('en-GB',GHANA)} ${time(s.at)} by ${esc(s.cashier)}. Stock, sales and profit are corrected to match.</p>
+  <div id="adjustitems"></div>
+  <label id="adjustadd">Add a product that was left out<select onchange="addAdjustItem(this.value);this.value=''"><option value="">Choose product</option>${opts(stocked)}</select></label>
+  <div class="row">${field('Customer','customer','text',`value="${esc(s.customer)}" maxlength="100"`)}${select('Payment','payment',opts([['Cash','Cash'],['Mobile Money','Mobile Money']],s.payment))}${field('Amount paid (GH₵)','paid','number',`step="0.01" min="0" value="${s.paid/100}" oninput="adjustTotals()"`)}</div>
+  <div id="adjusttotal" aria-live="polite"></div>
+  ${field('Why are you changing this sale?','reason','text','maxlength="300" placeholder="e.g. Typed 2 boxes instead of 1"')}
+  <div class="actions"><button class="btn add">Save changes</button><button type="button" class="btn alt" onclick="closeAdjust()">Close</button></div></form>`;
+  $('#adjust').style.display='block';$('#adjust').scrollTop=0;
+  renderAdjustItems();
+}
+function closeAdjust(){adjusting=null;$('#adjust').style.display='none';$('#adjust').innerHTML=''}
+function addAdjustItem(id){
+  const p=product(id);
+  if(!p||!adjusting)return;
+  adjusting.rows.push({product:id,name:p.name,measure:'',quantity:'1',price:''});
+  setAdjustMeasure(adjusting.rows.length-1,isUnit(p)?'unit':'kg');
+}
+function setAdjustMeasure(n,measure){
+  const row=adjusting.rows[n], p=product(row.product), size=p.box||boxSizes(p.id)[0]||0;
+  const price=measure==='unit'?p.unitPrice:measure==='kg'?p.price:isUnit(p)?unitBoxPrice(p):p.boxPrice||Math.round(size*p.price/1000);
+  Object.assign(row,{measure,price:price?String(price/100):''});
+  renderAdjustItems();
+}
+function renderAdjustItems(){
+  $('#adjustitems').innerHTML=adjusting.rows.map((r,n)=>{
+    const p=r.index==null&&product(r.product);
+    return `<div class="adjust-item"><div><strong>${esc(r.name)}</strong>${p?`<select aria-label="Sold as" onchange="setAdjustMeasure(${n},this.value)">${opts(isUnit(p)?[['unit','Units'],['box','Box']]:[['kg','Kilograms'],['box','Box']],r.measure)}</select>`:`<span class="muted" style="display:block">Recorded: ${esc(r.was)}</span>`}</div>
+    <label>${MEASURES[r.measure][0]}<input type="number" step="any" min="0" value="${esc(r.quantity)}" oninput="adjusting.rows[${n}].quantity=this.value;adjustTotals()"></label>
+    <label>${MEASURES[r.measure][1]}<input type="number" step="0.01" min="0" value="${esc(r.price)}" oninput="adjusting.rows[${n}].price=this.value;adjustTotals()"></label>
+    <b></b><button type="button" class="btn danger small" onclick="adjusting.rows.splice(${n},1);renderAdjustItems()">Remove</button></div>`;
+  }).join('')||'<p class="muted">No products left. To remove the whole sale, close this and use Cancel sale.</p>';
+  adjustTotals();
+}
+const adjustAmount=r=>r.index!=null&&r.quantity===r.oldQuantity&&r.price===r.oldPrice?r.oldAmount:roundedPurchase(Number((Number(r.quantity)*Math.round(Number(r.price)*100)).toFixed(6)))||0;
+function adjustTotals(){
+  const s=adjusting.sale, total=sum(adjusting.rows,adjustAmount), paid=Math.round(Number($('#adjust form').elements.paid.value)*100)||0;
+  document.querySelectorAll('.adjust-item>b').forEach((el,n)=>el.textContent=money(adjustAmount(adjusting.rows[n])));
+  $('#adjusttotal').innerHTML=`Total: <b>${total===s.total?money(total):`${money(s.total)} → ${money(total)}`}</b><br>${paid<total?`<b style="color:#b4232a">Amount paid is ${money(total-paid)} short. Correct the amount paid.</b>`:`Balance for customer: <b>${money(paid-total)}</b>`}`;
+  return{total,paid};
+}
+async function submitAdjust(form){
+  const s=adjusting.sale, f=form.elements;
+  need(adjusting.rows.length,'Keep at least one product, or cancel the sale instead.');
+  for(const r of adjusting.rows){num(r.quantity,`quantity of ${r.name}`);num(r.price,`price of ${r.name}`)}
+  const{total,paid}=adjustTotals();
+  if(paid<total||!paid)markFormErrors(form,['paid'],`The amount paid is less than the new total of ${money(total)}.`);
+  const changed=adjusting.rows.length!==s.items.length||adjusting.rows.some(r=>r.index==null||r.quantity!==r.oldQuantity||r.price!==r.oldPrice)
+    ||paid!==s.paid||f.payment.value!==s.payment||(f.customer.value.trim()||'Walk-in customer')!==s.customer;
+  need(changed,'Nothing has been changed yet.');
+  const reason=f.reason.value.trim();
+  if(!reason)markFormErrors(form,['reason'],'Enter why you are changing this sale.');
+  if(!confirm(`Save these changes to sale ${s.no}?\n\nTotal: ${money(s.total)} → ${money(total)}\nAmount paid: ${money(paid)}\nBalance for customer: ${money(paid-total)}\nReason: ${reason}\n\nStock and profit will be corrected.`))return;
+  await api(`/api/sales/${encodeURIComponent(s.id)}/adjust`,{method:'POST',body:JSON.stringify({
+    version:(s.adjustments||[]).length,reason,customer:f.customer.value,payment:f.payment.value,paid:f.paid.value,
+    items:adjusting.rows.map(r=>r.index==null?{product:r.product,measure:r.measure,quantity:r.quantity,price:r.price}
+      :{index:r.index,...(r.quantity!==r.oldQuantity?{quantity:r.quantity}:{}),...(r.price!==r.oldPrice?{price:r.price}:{})})
+  })});
+  closeAdjust();toast(`Sale ${s.no} adjusted.`);await render();
+}
 function writeOff(id){
   if(!confirm('Remove this batch from stock?'))return;
   act(()=>api(`/api/batches/${encodeURIComponent(id)}/write-off`,{method:'POST'}));
@@ -1334,6 +1428,7 @@ document.addEventListener('submit',async e=>{
       if(Math.round(Number(f.paid.value)*100)<saleTotal)markFormErrors(e.target,['paid'],`Amount given is less than the total of ${money(saleTotal)}.`);
       await recordSale(f);
     }
+    if(form==='adjust')await submitAdjust(e.target);
     if(form==='receive')await receive(f);
     if(form==='shop'){
       if(!f.name.value.trim())markFormErrors(e.target,['name'],'Enter the shop name.');
